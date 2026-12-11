@@ -341,7 +341,7 @@ kbd { font:600 12px Menlo,monospace; background:rgba(242,250,246,.09); border:1p
 <main id="overlay" aria-label="2046 海岛飞行">
   <section id="intro" aria-labelledby="title">
     <div class="intro-content">
-      <div class="seed">海岛种子 <b id="seed">正在生成</b></div>
+      <div class="seed">海岛种子 <b id="seed">正在生成</b><span id="season"></span></div>
       <h1 id="title"><span class="year">2046</span><span class="name">海岛飞行</span></h1>
       <p class="intro-copy">掠过海岸，沿河寻找瀑布。<br>落地驾驶、贴海航行，探索废港和观测站。</p>
       <button class="primary" type="button" id="takeoff" disabled>开始飞行</button>
@@ -354,7 +354,7 @@ kbd { font:600 12px Menlo,monospace; background:rgba(242,250,246,.09); border:1p
         <div><dt>水平转向</dt><dd><kbd>A</kbd><kbd>D</kbd><kbd>←</kbd><kbd>→</kbd></dd></div>
         <div><dt>弧形抛弹 / 冲锋枪</dt><dd><kbd>Q</kbd><kbd>E</kbd></dd></div>
         <div><dt>自动巡航与返航补能</dt><dd><kbd>R</kbd></dd></div>
-        <div><dt>快速悬停 / 恢复</dt><dd><kbd>Space</kbd></dd></div>
+        <div><dt>点按悬停 / 长按垂直上升</dt><dd><kbd>Space</kbd></dd></div>
         <div><dt>触摸飞行</dt><dd>滑动右下圆盘</dd></div>
         <div><dt>触摸视角</dt><dd>拖拽主画面</dd></div>
       </dl>
@@ -438,6 +438,7 @@ kbd { font:600 12px Menlo,monospace; background:rgba(242,250,246,.09); border:1p
 const createIsland = (() => {
 function createIsland(inputSeed) {
   const seed = inputSeed >>> 0;
+  const seasonIndex = seed % 4;
   const TAU = Math.PI * 2;
   const tileSize = 224;
   const tileCount = 16;
@@ -686,6 +687,106 @@ function createIsland(inputSeed) {
     return Math.max(land, waterAt(x, z, land) ?? -Infinity);
   }
 
+  const solidCells = new Map();
+  const solidCellSize = 14;
+  function indexSolid(hull, minX, minZ, maxX, maxZ) {
+    const left = Math.floor(minX / solidCellSize), right = Math.floor(maxX / solidCellSize);
+    const top = Math.floor(minZ / solidCellSize), bottom = Math.floor(maxZ / solidCellSize);
+    for (let row = top; row <= bottom; row++) {
+      for (let col = left; col <= right; col++) {
+        const key = col + row * 1024;
+        if (!solidCells.has(key)) solidCells.set(key, []);
+        solidCells.get(key).push(hull);
+      }
+    }
+  }
+  function addSolidBox(x, y, z, hx, hy, hz, cosine, sine) {
+    const ex = Math.abs(cosine * hx) + Math.abs(sine * hz);
+    const ez = Math.abs(sine * hx) + Math.abs(cosine * hz);
+    indexSolid({ type: 'box', x, y, z, hx, hy, hz, cosine, sine }, x - ex, z - ez, x + ex, z + ez);
+  }
+  function addSolidEllipsoid(x, y, z, hx, hy, hz) {
+    indexSolid({ type: 'ellipsoid', x, y, z, hx, hy, hz }, x - hx, z - hz, x + hx, z + hz);
+  }
+  function addSolidBough(a, b, start, end) {
+    const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+    const limit = Math.max(start, end);
+    const x = a[0], y = a[1], z = a[2];
+    indexSolid({ type: 'bough', x, y, z, dx, dy, dz, start, end,
+      invLength: 1 / Math.max(1e-6, dx * dx + dy * dy + dz * dz) },
+    Math.min(x, b[0]) - limit, Math.min(z, b[2]) - limit,
+    Math.max(x, b[0]) + limit, Math.max(z, b[2]) + limit);
+  }
+  function addSolidTriangle(a, b, c) {
+    const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const cross = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
+    const length = Math.hypot(...cross);
+    if (length < 1e-4) return;
+    const normal = cross.map(v => v / length);
+    indexSolid({ type: 'triangle', vertices: [a, b, c], normal },
+      Math.min(a[0], b[0], c[0]), Math.min(a[2], b[2], c[2]),
+      Math.max(a[0], b[0], c[0]), Math.max(a[2], b[2], c[2]));
+  }
+  function nearTriangle(hull, x, y, z, radius) {
+    const points = hull.vertices;
+    const normal = hull.normal;
+    const a = points[0];
+    const distance = (x - a[0]) * normal[0] + (y - a[1]) * normal[1] + (z - a[2]) * normal[2];
+    if (Math.abs(distance) > radius + 1e-6) return false;
+    let interior = true;
+    for (let i = 0; i < 3; i++) {
+      const a = points[i], b = points[(i + 1) % 3];
+      const u = b[0] - a[0], v = b[1] - a[1], w = b[2] - a[2];
+      const dx = x - a[0], dy = y - a[1], dz = z - a[2];
+      const side = (v * dz - w * dy) * normal[0] + (w * dx - u * dz) * normal[1] + (u * dy - v * dx) * normal[2];
+      if (side >= 0) continue;
+      const t = clamp((dx * u + dy * v + dz * w) / (u * u + v * v + w * w));
+      if ((dx - u * t) ** 2 + (dy - v * t) ** 2 + (dz - w * t) ** 2 <= radius ** 2) return true;
+      interior = false;
+    }
+    return interior;
+  }
+  function scanSolids(x, y, z, radius, vegetationOnly) {
+    const left = Math.floor((x - radius) / solidCellSize), right = Math.floor((x + radius) / solidCellSize);
+    const top = Math.floor((z - radius) / solidCellSize), bottom = Math.floor((z + radius) / solidCellSize);
+    for (let row = top; row <= bottom; row++) {
+      for (let col = left; col <= right; col++) {
+        const hulls = solidCells.get(col + row * 1024);
+        if (!hulls) continue;
+        for (const hull of hulls) {
+          if (hull.type === 'triangle') {
+            if (!vegetationOnly && nearTriangle(hull, x, y, z, radius)) return true;
+            continue;
+          }
+          const dx = x - hull.x, dy = y - hull.y, dz = z - hull.z;
+          if (hull.type === 'box') {
+            if (vegetationOnly || Math.abs(dy) > hull.hy + radius) continue;
+            const u = Math.max(0, Math.abs(dx * hull.cosine + dz * hull.sine) - hull.hx);
+            const v = Math.max(0, Math.abs(dy) - hull.hy);
+            const w = Math.max(0, Math.abs(-dx * hull.sine + dz * hull.cosine) - hull.hz);
+            if (u * u + v * v + w * w <= radius * radius) return true;
+          } else if (hull.type === 'ellipsoid') {
+            if (Math.abs(dy) > hull.hy + radius) continue;
+            if ((dx / (hull.hx + radius)) ** 2 + (dy / (hull.hy + radius)) ** 2 + (dz / (hull.hz + radius)) ** 2 <= 1) return true;
+          } else {
+            if (dy < Math.min(0, hull.dy) - hull.start - radius || dy > Math.max(0, hull.dy) + hull.start + radius) continue;
+            const t = clamp((dx * hull.dx + dy * hull.dy + dz * hull.dz) * hull.invLength);
+            const r = mix(hull.start, hull.end, t) + radius;
+            if ((dx - hull.dx * t) ** 2 + (dy - hull.dy * t) ** 2 + (dz - hull.dz * t) ** 2 <= r * r) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  function solidAt(x, y, z, radius = 0) {
+    return scanSolids(x, y, z, Math.max(0, radius), false);
+  }
+  function hitScenery(x, y, z) {
+    return scanSolids(x, y, z, 0, true);
+  }
+
   function builder() {
     return { vertices: [], indices: [] };
   }
@@ -715,11 +816,35 @@ function createIsland(inputSeed) {
     return { vertices: new Float32Array(mesh.vertices), indices: new IndexArray(mesh.indices) };
   }
   const rgbMix = (a, b, t) => [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)];
+  const seasons = [
+    { turf: [[0.033, 0.106, 0.027], [0.162, 0.257, 0.061]], green: [[0.042, 0.119, 0.036], [0.168, 0.273, 0.065]],
+      pine: [[0.034, 0.093, 0.040], [0.119, 0.232, 0.069]], grass: [[0.076, 0.175, 0.040], [0.200, 0.220, 0.071]] },
+    { turf: [[0.039, 0.099, 0.029], [0.163, 0.239, 0.065]], green: [[0.026, 0.076, 0.027], [0.093, 0.202, 0.047]],
+      pine: [[0.026, 0.076, 0.027], [0.093, 0.202, 0.047]], grass: [[0.082, 0.171, 0.045], [0.217, 0.210, 0.080]] },
+    { turf: [[0.065, 0.084, 0.024], [0.229, 0.190, 0.055]], green: [[0.053, 0.105, 0.027], [0.159, 0.226, 0.068]],
+      pine: [[0.026, 0.073, 0.036], [0.071, 0.163, 0.062]], grass: [[0.104, 0.127, 0.042], [0.253, 0.173, 0.059]] },
+    { turf: [[0.046, 0.064, 0.046], [0.130, 0.153, 0.104]], green: [[0.049, 0.069, 0.051], [0.116, 0.138, 0.083]],
+      pine: [[0.023, 0.058, 0.045], [0.071, 0.125, 0.077]], grass: [[0.069, 0.099, 0.061], [0.175, 0.172, 0.115]] }
+  ];
+  const palette = seasons[seasonIndex];
+  const autumnGold = [0.56, 0.305, 0.047];
+  const autumnOrange = [0.56, 0.163, 0.036];
+  const autumnRed = [0.409, 0.069, 0.031];
+  function treeColor(x, y, z, broadleaf, choice) {
+    const tones = broadleaf ? palette.green : palette.pine;
+    const base = rgbMix(tones[0], tones[1], choice);
+    if (seasonIndex !== 2 || !broadleaf) return base;
+    const aspect = noise(x + 147, z - 212, 304, 258) * 0.79 + noise(x, z, 101, 259) * 0.21;
+    const change = noise(x - 311, z + 51, 368, 260) + (choice - 0.5) * 0.14 + y * 0.00029;
+    const warm = aspect < 0.53 ? rgbMix(autumnGold, autumnOrange, fade(0.25, 0.55, aspect))
+      : rgbMix(autumnOrange, autumnRed, fade(0.53, 0.76, aspect));
+    return rgbMix(base, warm, fade(0.21, 0.55, change) * (0.85 + choice * 0.13));
+  }
   function landColor(x, y, z, slope) {
     const wetness = noise(x, z, 255, 36);
     const cover = noise(x, z, 81, 34) * 0.35 + noise(x, z, 188, 35) * 0.65;
     const glade = fade(0.26, 0.72, cover);
-    const turf = rgbMix([0.039, 0.099, 0.029], [0.163, 0.239, 0.065], glade);
+    const turf = rgbMix(palette.turf[0], palette.turf[1], glade);
     const sand = rgbMix([0.217, 0.158, 0.102], [0.43, 0.339, 0.206], wetness);
     const slate = rgbMix([0.117, 0.15, 0.124], [0.29, 0.251, 0.176], wetness);
     const outcrops = fade(0.48, 0.72, slope + noise(x, z, 62, 37) * 0.19);
@@ -788,11 +913,20 @@ function createIsland(inputSeed) {
     return false;
   }
 
+  function structuralFace(mesh, points, color, kind) {
+    face(mesh, points, color, kind);
+    if (mesh.captureSolids) {
+      for (let i = 1; i < points.length - 1; i++) addSolidTriangle(points[0], points[i], points[i + 1]);
+    }
+  }
   function box(mesh, origin, half, color, kind, turnAngle = 0) {
     const [x, y, z] = origin;
     const [w, h, d] = half;
     const sin = Math.sin(turnAngle);
     const cos = Math.cos(turnAngle);
+    if (mesh.captureSolids && Math.max(w, h, d) >= 0.6 && Math.min(w, h, d) >= 0.10) {
+      addSolidBox(x, y, z, w, h, d, cos, sin);
+    }
     const p = (u, v, t) => [x + u * cos - t * sin, y + v, z + u * sin + t * cos];
     const a = p(-w, -h, -d), b = p(w, -h, -d), c = p(w, -h, d), e = p(-w, -h, d);
     const A = p(-w, h, -d), B = p(w, h, -d), C = p(w, h, d), E = p(-w, h, d);
@@ -847,7 +981,7 @@ function createIsland(inputSeed) {
     if (hangar) {
       const roof = [0.141, 0.220, 0.218];
       for (const side of [-1, 1]) {
-        face(mesh, [p(-w, eaves, side * d), p(w, eaves, side * d), p(0, height, side * d)], tint, 2);
+        structuralFace(mesh, [p(-w, eaves, side * d), p(w, eaves, side * d), p(0, height, side * d)], tint, 2);
       }
       const panels = fine ? 16 : 7;
       for (let panel = 0; panel < panels; panel++) {
@@ -859,7 +993,7 @@ function createIsland(inputSeed) {
           const cracked = (panel + side + 5) % 4 === 0;
           const color = damaged || cracked ? rgbMix(roof, rust, damaged ? 0.62 : 0.34) : roof;
           const roofY = height - nearRidge * (height - eaves) / w;
-          face(mesh, [p(side * nearRidge, roofY, back), p(side * (w + 0.38), eaves, back),
+          structuralFace(mesh, [p(side * nearRidge, roofY, back), p(side * (w + 0.38), eaves, back),
             p(side * (w + 0.38), eaves + 0.025, front), p(side * (nearRidge * 0.84), roofY - 0.02, front)], color, 3);
         }
         if (fine && panel % 2 === 0) {
@@ -963,7 +1097,7 @@ function createIsland(inputSeed) {
       for (let panel = 0; panel < segments; panel++) {
         const a = panel * TAU / segments, b = (panel + 1) * TAU / segments;
         const missing = panel > segments * 0.70 && panel <= segments * 0.84;
-        if (!missing) face(mesh, [hub, at(a, radius), at(b, radius)], panel % 3 ? chalk : [0.260, 0.307, 0.273], 3);
+        if (!missing) structuralFace(mesh, [hub, at(a, radius), at(b, radius)], panel % 3 ? chalk : [0.260, 0.307, 0.273], 3);
         face(mesh, [at(a, radius), at(a, radius + 0.14), at(b, radius + 0.14), at(b, radius)], iron, 3);
       }
       if (fine) {
@@ -995,6 +1129,12 @@ function createIsland(inputSeed) {
     }
   }
   function branch(mesh, points, radii, sides, tint, phase, kind = 4) {
+    if (mesh === null) {
+      for (let i = 0; i < points.length - 1; i++) {
+        if (radii[i] >= 0.11) addSolidBough(points[i], points[i + 1], radii[i] * 0.78, radii[i + 1] * 0.78);
+      }
+      return;
+    }
     const first = points[0];
     const end = points.at(-1);
     const dx = end[0] - first[0], dy = end[1] - first[1], dz = end[2] - first[2];
@@ -1023,8 +1163,13 @@ function createIsland(inputSeed) {
   const foliageCore = [[0, 1]];
   function crown(mesh, x, y, z, width, rise, shade, key, phase, sides, detail) {
     const rings = detail ? foliageRings : foliageCore;
-    const start = mesh.vertices.length / 10;
     const stretch = 0.78 + hash(key, 0, 141) * 0.32;
+    if (mesh === null) {
+      const core = detail ? 0.62 : 0.47;
+      addSolidEllipsoid(x, y, z, width * core, rise * (detail ? 0.53 : 0.36), width * stretch * core);
+      return;
+    }
+    const start = mesh.vertices.length / 10;
     for (let row = 0; row < rings.length; row++) {
       const [level, radius] = rings[row];
       for (let i = 0; i < sides; i++) {
@@ -1092,15 +1237,19 @@ function createIsland(inputSeed) {
     const root = [x, Math.min(y, floor) - 0.28, z];
     const trunk = (t) => [x + leanX * t * t, y + size * t, z + leanZ * t * t];
     const bark = rgbMix([0.079, 0.053, 0.034], [0.187, 0.138, 0.090], hash(key, 0, 151));
-    const green = rgbMix(color, broadleaf ? [0.129, 0.194, 0.056] : [0.059, 0.121, 0.055],
-      0.21 + hash(key, 1, 151) * 0.42);
+    const coldCrown = broadleaf && seasonIndex === 3;
+    const fallCrown = broadleaf && seasonIndex === 2;
+    const canopyScale = coldCrown ? 0.55 : 1;
+    const canopyShade = broadleaf ? rgbMix(palette.green[0], palette.green[1], 0.34)
+      : rgbMix(palette.pine[0], palette.pine[1], 0.27);
+    const green = rgbMix(color, canopyShade, (0.21 + hash(key, 1, 151) * 0.42) * (fallCrown ? 0.24 : 1));
     if (!detail) {
       branch(mesh, [root, trunk(0.56)], [size * 0.037, size * 0.014], 3, bark, angle);
       if (broadleaf) {
-        crown(mesh, x + leanX * 0.56, y + size * 0.71, z + leanZ * 0.50, size * 0.36, size * 0.39,
+        crown(mesh, x + leanX * 0.56, y + size * 0.71, z + leanZ * 0.50, size * 0.36 * canopyScale, size * 0.39 * canopyScale,
           green, key, angle, 6, false);
         crown(mesh, x + Math.cos(angle) * size * 0.25, y + size * 0.60, z + Math.sin(angle) * size * 0.25,
-          size * 0.24, size * 0.28, color, key + 12, angle + 0.4, 5, false);
+          size * 0.24 * canopyScale, size * 0.28 * canopyScale, color, key + 12, angle + 0.4, 5, false);
       } else {
         for (let tier = 0; tier < 3; tier++) {
           const at = 0.42 + tier * 0.213;
@@ -1113,7 +1262,7 @@ function createIsland(inputSeed) {
     }
     if (broadleaf) {
       branch(mesh, [root, trunk(0.48), trunk(0.70)], [size * 0.044, size * 0.025, size * 0.012], 6, bark, angle);
-      crown(mesh, x + leanX * 0.66, y + size * 0.81, z + leanZ * 0.66, size * 0.235, size * 0.31,
+      crown(mesh, x + leanX * 0.66, y + size * 0.81, z + leanZ * 0.66, size * 0.235 * canopyScale, size * 0.31 * canopyScale,
         green, key, angle, 6, true);
       const limbs = articulated ? 5 : 3;
       for (let limb = 0; limb < limbs; limb++) {
@@ -1130,8 +1279,9 @@ function createIsland(inputSeed) {
         } else {
           branch(mesh, [base, bud], [size * 0.018, size * 0.0032], 4, bark, axis);
         }
-        const tint = rgbMix(green, [0.035, 0.098, 0.033], limb * 0.09);
-        const width = size * mix(0.145, 0.235, hash(key, limb, 155));
+        if (coldCrown && limb % 2 === 1) continue;
+        const tint = rgbMix(green, fallCrown ? [0.235, 0.111, 0.035] : palette.green[0], limb * 0.09);
+        const width = size * mix(0.145, 0.235, hash(key, limb, 155)) * canopyScale;
         const crownX = bud[0] + dx * span * 0.17, crownZ = bud[2] + dz * span * 0.17;
         const edgeWidth = width * (sprays ? 0.89 : 0.96);
         crown(mesh, crownX, y + size * level, crownZ, edgeWidth, width * 0.79,
@@ -1155,7 +1305,7 @@ function createIsland(inputSeed) {
         const base = trunk(level);
         const bud = [base[0] + dx * span, base[1] + size * (0.025 + t * 0.03), base[2] + dz * span];
         branch(mesh, [base, bud], [size * (0.011 - t * 0.006), size * 0.003], 4, bark, axis);
-        const tint = rgbMix(green, [0.128, 0.208, 0.074], 0.06 + t * 0.31);
+        const tint = rgbMix(green, palette.pine[1], 0.06 + t * 0.31);
         const width = size * (0.18 - t * 0.065);
         crown(mesh, bud[0], bud[1] + size * 0.040, bud[2], width, width * (coast ? 0.63 : 0.74),
           tint, key + limb * 11 + 2, axis, articulated ? 6 : 5, false);
@@ -1315,8 +1465,8 @@ function createIsland(inputSeed) {
   }
 
   function fern(mesh, x, y, z, size, key) {
-    const baseColor = [0.068, 0.154, 0.048];
-    const tipColor = [0.116, 0.209, 0.055];
+    const baseColor = rgbMix(palette.grass[0], palette.turf[0], 0.31);
+    const tipColor = rgbMix(palette.grass[0], palette.grass[1], 0.27);
     for (let i = 0; i < 5; i++) {
       const angle = i * 2.399 + hash(key, i, 192) * 0.87;
       const dx = Math.cos(angle), dz = Math.sin(angle);
@@ -1360,11 +1510,29 @@ function createIsland(inputSeed) {
     for (let i = 0; i < 42; i++) {
       const x = originX + 3 + hash(tile.id, i, 195) * (tileSize - 6);
       const z = originZ + 3 + hash(tile.id, i, 196) * (tileSize - 6);
-      const y = surface(x, z);
-      const shore = y < 13;
+      const terrain = heightAt(x, z);
+      const shore = terrain < 13;
       const size = 0.24 + hash(tile.id, i, 197) ** 2.3 * (shore ? 2.95 : 2.45);
-      if ((!detail && size < 1.62) || !sceneryLocation(x, y, z, shore ? 0.5 : 1.5)) continue;
       const key = tile.id * 443 + i;
+      let y;
+      if (size >= 1.62) {
+        if (detail) {
+          y = tile.rockLevels[i];
+          if (!Number.isFinite(y)) continue;
+        } else {
+          const drawn = surface(x, z);
+          if (!sceneryLocation(x, terrain, z, 1.25) || Math.abs(drawn - terrain) > size * 0.32) continue;
+          y = Math.min(terrain, drawn + 0.18);
+          tile.rockLevels[i] = y;
+          const rise = size * mix(0.44, 1.15, hash(key, 0, 184));
+          addSolidEllipsoid(x + size * 0.01, y + 0.08 + rise * 0.29, z + size * 0.07,
+            size * 0.44, rise * 0.37, size * (shore ? 0.32 : 0.38));
+        }
+      } else {
+        if (!detail) continue;
+        y = surface(x, z);
+        if (!sceneryLocation(x, y, z, shore ? 0.5 : 1.5)) continue;
+      }
       boulder(mesh, x, y + 0.08, z, size, key, shore, detail);
       if (detail && i % 4 === 0 && shore && y > 1.5 && size > 0.6) {
         const u = x - size * 0.52, v = z + size * 1.1;
@@ -1384,7 +1552,7 @@ function createIsland(inputSeed) {
       if (hash(tile.id, i, 200) > fade(0.27, 0.62, cover) * 0.89) continue;
       const climate = noise(x, z, 340, 186);
       const dry = Math.max(1 - fade(4, 48, y), fade(210, 350, y), fade(0.5, 0.91, climate));
-      const tint = rgbMix([0.082, 0.171, 0.045], [0.217, 0.210, 0.080], dry * 0.91);
+      const tint = rgbMix(palette.grass[0], palette.grass[1], dry * 0.91);
       const key = tile.id * 443 + i;
       const size = mix(0.44, 1.28, hash(key, tile.id, 201)) * (0.83 + dry * 0.35);
       const clumps = cover > 0.60 ? 7 : 4;
@@ -1430,7 +1598,7 @@ function createIsland(inputSeed) {
       if (gradient > 0.88 || !sceneryLocation(x, y, z, 2.2)) continue;
       const key = tile.id * 977 + i;
       const bright = Math.max(1 - fade(7, 59, y), fade(182, 350, y), 1 - moistSoil);
-      const tint = rgbMix([0.079, 0.157, 0.043], [0.176, 0.181, 0.074], bright * 0.85);
+      const tint = rgbMix(palette.grass[0], palette.grass[1], bright * 0.71);
       const tufts = cover > 0.56 ? 3 : 2;
       for (let j = 0; j < tufts && bladesBudget > 0; j++) {
         const angle = hash(key, j, 233) * TAU;
@@ -1451,6 +1619,7 @@ function createIsland(inputSeed) {
 
   function buildTile(tile, detail) {
     const mesh = builder();
+    mesh.captureSolids = !detail;
     const segments = detail || tile.fallTerrain ? 48 : 16;
     const startX = tile.x - tileSize / 2;
     const startZ = tile.z - tileSize / 2;
@@ -1507,9 +1676,11 @@ function createIsland(inputSeed) {
     const sprayShare = Math.min(1, 124 / Math.max(1, tile.trees.length));
     const sprayBudget = { remaining: 215 };
     for (const tree of tile.trees) {
-      const articulated = detail && hash(tree.key, tile.id, 207) < articulatedShare;
-      const sprays = detail && hash(tree.key, tile.id, 226) < sprayShare;
-      shapeTree(mesh, tree, detail, renderedGround(tree.x, tree.z), articulated, sprays, sprayBudget);
+      const articulated = hash(tree.key, tile.id, 207) < articulatedShare;
+      const sprays = hash(tree.key, tile.id, 226) < sprayShare;
+      const floor = renderedGround(tree.x, tree.z);
+      shapeTree(mesh, tree, detail, floor, articulated, sprays, sprayBudget);
+      if (!detail) shapeTree(null, tree, true, floor, articulated, sprays, { remaining: 0 });
     }
     drawRoad(mesh, tile, segments, startX, startZ, renderedGround);
     for (let i = 0; i < structures.length; i++) {
@@ -1531,7 +1702,7 @@ function createIsland(inputSeed) {
       const submerged = samples.every((u) => samples.every((v) => heightAt(x + u, z + v) < -13));
       if (submerged) continue;
       const fallTerrain = isFallTile(x, z);
-      const tile = { x, z, size: tileSize, id, trees: [], submerged, fallTerrain };
+      const tile = { x, z, size: tileSize, id, trees: [], rockLevels: [], submerged, fallTerrain };
       const cells = 18;
       const treeStep = tileSize / cells;
       for (let row = 0; row < cells; row++) {
@@ -1550,45 +1721,16 @@ function createIsland(inputSeed) {
           const track = roadNear(px, pz);
           if (slope < 0.73 || (stream && stream.distance < stream.width + 3.5)
             || (track && track.distance < 9) || ruins.some((r) => Math.hypot(px - r.x, pz - r.z) < 35)) continue;
-          const color = rgbMix([0.026, 0.076, 0.027], [0.093, 0.202, 0.047], hash(a, b, 58));
+          const broadleaf = py < 225 && hash(a, b, 61) < 0.62;
+          const color = treeColor(px, py, pz, broadleaf, hash(a, b, 58));
           const crown = mix(0.82, 1.24, cluster);
           tile.trees.push({ x: px, y: py - 0.22, z: pz, color, size: crown * mix(3.6, 13.6, hash(a, b, 59)),
-            turn: hash(a, b, 60) * TAU, broadleaf: py < 225 && hash(a, b, 61) < 0.62, key: a + b * 293 });
+            turn: hash(a, b, 60) * TAU, broadleaf, key: a + b * 293 });
         }
       }
       tile.coarse = buildTile(tile, false);
       tiles.push(tile);
     }
-  }
-
-  const sceneryCells = new Map();
-  const scenerySpan = 14;
-  for (const tile of tiles) {
-    for (const tree of tile.trees) {
-      const key = Math.floor(tree.x / scenerySpan) + 1024 * Math.floor(tree.z / scenerySpan);
-      if (!sceneryCells.has(key)) sceneryCells.set(key, []);
-      sceneryCells.get(key).push(tree);
-    }
-  }
-  function hitScenery(x, y, z) {
-    const column = Math.floor(x / scenerySpan);
-    const row = Math.floor(z / scenerySpan);
-    for (let j = row - 1; j <= row + 1; j++) {
-      for (let i = column - 1; i <= column + 1; i++) {
-        const trees = sceneryCells.get(i + j * 1024);
-        if (!trees) continue;
-        for (const tree of trees) {
-          const above = (y - tree.y) / tree.size;
-          if (above < -0.05 || above > 1.02) continue;
-          const distance = Math.hypot(x - tree.x, z - tree.z);
-          if (above < 0.62 && distance < tree.size * 0.049 + 0.20) return true;
-          const canopy = tree.broadleaf ? 0.39 * fade(0.34, 0.58, above) * (1 - fade(0.76, 1.04, above))
-            : 0.29 * fade(0.22, 0.37, above) * (1 - fade(0.47, 1.04, above));
-          if (canopy > 0.01 && distance < tree.size * canopy) return true;
-        }
-      }
-    }
-    return false;
   }
 
   function placeProbes() {
@@ -1653,7 +1795,9 @@ function createIsland(inputSeed) {
   start.yaw = Math.atan2(waterfall.x - start.x, start.z - waterfall.z);
   start.pitch = -0.10;
   return {
-    seed, heightAt, surfaceAt, waterAt, blocked, hitScenery, start, tiles, water: finish(riverMesh),
+    // Conservative envelope of the bounded terrain terms plus the tallest built prop.
+    seed, seasonIndex, collisionCeiling: 930, heightAt, surfaceAt, waterAt, blocked, solidAt, hitScenery, start,
+    tiles, water: finish(riverMesh),
     makeFine: (tile) => buildTile(tile, true),
     landmarks: { waterfall, ruins, river, road },
     probeSites: placeProbes()
@@ -1672,7 +1816,8 @@ function createFlight(island, lookElement) {
   const cruiseSeconds = 1800;
   const state = {
     energy: 1, speed: 0, horizontalSpeed: 0, throttle: 0, mode: "hover",
-    vehicle: "flight", elapsed: 0, remaining: cruiseSeconds / 1.25, ended: false,
+    vehicle: "flight", collisions: 0, verticalLift: false,
+    elapsed: 0, remaining: cruiseSeconds / 1.25, ended: false,
   };
   const controls = new Set([
     "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyW", "KeyA", "KeyS", "KeyD",
@@ -1687,6 +1832,9 @@ function createFlight(island, lookElement) {
   const holdSeconds = 0.2;
   const upward = { held: false, seconds: 0, began: NaN };
   const downward = { held: false, seconds: 0, began: NaN };
+  const liftButton = { held: false, seconds: 0, began: NaN };
+  const hull = .42;
+  const reboundDuration = .72;
 
   let inputEnabled = !inputWindow;
   let resumeThrottle = 0;
@@ -1707,6 +1855,8 @@ function createFlight(island, lookElement) {
   let travel = 0;
   let mediumSeconds = 0;
   let autopilot = null;
+  let liftSuppressed = false;
+  let rebound = null;
 
   const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
   const isHeld = code => keys.has(code) || pointerKeys.has(code);
@@ -1763,46 +1913,47 @@ function createFlight(island, lookElement) {
   }
 
   function adjustThrottle(delta) {
-    if (!inputEnabled || state.ended || autopilot || !Number.isFinite(delta) || delta === 0) return;
+    if (!inputEnabled || state.ended || autopilot || rebound || state.verticalLift || !Number.isFinite(delta) || delta === 0) return;
     resumeThrottle = 0;
     changeThrottle(state.throttle + Math.sign(delta));
   }
 
   function startControl(code) {
-    switch (code) {
-      case "ShiftLeft":
-      case "ShiftRight":
-        adjustThrottle(1);
-        break;
-      case "Space":
-        if (autopilot) break;
-        if (state.throttle !== 0) {
-          resumeThrottle = state.throttle;
-          changeThrottle(0);
-        } else if (resumeThrottle !== 0) {
-          changeThrottle(resumeThrottle);
-          resumeThrottle = 0;
-        }
-        break;
+    if (code === "ShiftLeft" || code === "ShiftRight") adjustThrottle(1);
+  }
+
+  function tapHover() {
+    if (autopilot || rebound) return;
+    if (state.throttle !== 0) {
+      resumeThrottle = state.throttle;
+      changeThrottle(0);
+    } else if (resumeThrottle !== 0) {
+      changeThrottle(resumeThrottle);
+      resumeThrottle = 0;
     }
   }
 
-  function resolveVerticalEdge(control, held, direction, at) {
-    if (control.held === held) return;
+  function wasTap(control, held, at) {
+    if (control.held === held) return false;
     control.held = held;
     if (held) {
       control.seconds = 0;
       control.began = at;
-      return;
+      return false;
     }
     const gestureSeconds = (at - control.began) / 1000;
     const duration = Number.isFinite(gestureSeconds) ? Math.max(control.seconds, gestureSeconds) : control.seconds;
-    if (duration + 1e-9 < holdSeconds) adjustThrottle(direction);
+    return duration + 1e-9 < holdSeconds;
   }
 
   function resolveControlEdges(at) {
-    resolveVerticalEdge(upward, isHeld("ArrowUp") || isHeld("KeyW"), 1, at);
-    resolveVerticalEdge(downward, isHeld("ArrowDown") || isHeld("KeyS"), -1, at);
+    if (wasTap(upward, isHeld("ArrowUp") || isHeld("KeyW"), at)) adjustThrottle(1);
+    if (wasTap(downward, isHeld("ArrowDown") || isHeld("KeyS"), at)) adjustThrottle(-1);
+    if (wasTap(liftButton, isHeld("Space"), at)) tapHover();
+    if (!liftButton.held) {
+      state.verticalLift = false;
+      liftSuppressed = false;
+    }
     const left = isHeld("ArrowLeft") || isHeld("KeyA");
     const right = isHeld("ArrowRight") || isHeld("KeyD");
     if (left && !leftHeld) leftTaps += 1;
@@ -1866,7 +2017,7 @@ function createFlight(island, lookElement) {
     keys.clear();
     pointerKeys.clear();
     observedKeys.clear();
-    for (const control of [upward, downward]) {
+    for (const control of [upward, downward, liftButton]) {
       control.held = false;
       control.seconds = 0;
       control.began = NaN;
@@ -1877,6 +2028,8 @@ function createFlight(island, lookElement) {
     rightTaps = 0;
     stickTurn = 0;
     stickVertical = 0;
+    state.verticalLift = false;
+    liftSuppressed = false;
     mouseYaw = 0;
     mousePitch = 0;
   }
@@ -1886,20 +2039,90 @@ function createFlight(island, lookElement) {
     if (!enabled) clearInput();
   }
 
-  function tryMove(x, desiredY, z, fromSurface, ride, step, climbLimit = .25) {
-    const surface = surfaceAt(x, z);
-    const floor = Math.min(ceiling, surface + clearance);
-    if (ride !== null) {
-      const distance = Math.hypot(x - camera.x, z - camera.z);
-      if (distance > .001 && Math.abs(surface - fromSurface) > .34 + distance * .76) return null;
-      desiredY = approach(camera.y, floor + ride, 1 - Math.exp(-13 * step));
-    } else if (floor - camera.y > climbLimit && floor > desiredY) return null;
-    const y = clamp(desiredY, floor, ceiling);
-    if (island.blocked?.(x, y, z)) return null;
-    camera.x = x;
-    camera.y = y;
-    camera.z = z;
+  function solidAt(x, y, z) {
+    return island.solidAt?.(x, y, z, hull) ?? island.blocked?.(x, y, z, hull) ?? false;
+  }
+
+  function sweep(x, y, z, surface, ride, dt, landing) {
+    const fromX = camera.x, fromY = camera.y, fromZ = camera.z;
+    const dx = x - fromX, dy = y - fromY, dz = z - fromZ;
+    const clearAbove = Math.min(fromY, y) - clearance > (island.collisionCeiling ?? Infinity);
+    const samples = clearAbove ? 1 : Math.max(1, Math.ceil(Math.hypot(dx, dy, dz) / .35));
+    const horizontal = Math.hypot(dx, dz) / samples;
+    const rideEase = 1 - Math.exp(-13 * dt / samples);
+    for (let i = 1; i <= samples; i++) {
+      const fraction = i / samples;
+      const nx = fromX + dx * fraction;
+      const nz = fromZ + dz * fraction;
+      const nextSurface = horizontal ? surfaceAt(nx, nz) : surface;
+      const floor = Math.min(ceiling, nextSurface + clearance);
+      let ny = fromY + dy * fraction;
+      const rise = nextSurface - surface;
+      if (ride !== null) {
+        if (horizontal > .001 && Math.abs(rise) > .26 + horizontal * .82) return null;
+        ny = approach(camera.y, floor + ride, rideEase);
+      } else if (ny < floor && horizontal > .001 && (!landing || rise > .12 + horizontal * .8)) {
+        return null;
+      }
+      ny = clamp(ny, floor, ceiling);
+      if (!clearAbove && solidAt(nx, ny, nz)) return null;
+      camera.x = nx;
+      camera.y = ny;
+      camera.z = nz;
+      surface = nextSurface;
+    }
     return surface;
+  }
+
+  function clearRetreat(yaw, vertical = false) {
+    const dx = vertical ? 0 : Math.sin(yaw);
+    const dz = vertical ? 0 : -Math.cos(yaw);
+    for (let d = .35; d <= 1.4; d += .35) {
+      const x = camera.x + dx * d;
+      const z = camera.z + dz * d;
+      const y = camera.y + (vertical ? d : 0);
+      const floor = surfaceAt(x, z) + clearance;
+      if (y > ceiling || floor > y + (state.vehicle === "flight" ? 0 : .42)
+        || solidAt(x, Math.max(y, floor), z)) return false;
+    }
+    return true;
+  }
+
+  function startRebound(dx, dy, dz, dt) {
+    if (rebound) {
+      velocityX = 0;
+      velocityY = 0;
+      velocityZ = 0;
+      for (const offset of [Math.PI / 2, -Math.PI / 2]) {
+        const side = wrapAngle(rebound.yaw + offset);
+        if (!clearRetreat(side)) continue;
+        rebound.yaw = side;
+        rebound.speed = Math.max(8, rebound.speed * .65);
+        rebound.lift = 0;
+        rebound.remaining = Math.max(rebound.remaining, .61);
+        return;
+      }
+      if (state.vehicle === "flight" && clearRetreat(rebound.yaw, true)) {
+        rebound.speed = 0;
+        rebound.lift = 9;
+        rebound.remaining = Math.max(rebound.remaining, .55);
+      }
+      return;
+    }
+    const horizontal = Math.hypot(dx, dz);
+    const yaw = horizontal > .004 ? Math.atan2(-dx, dz) : wrapAngle(camera.yaw + Math.PI);
+    const speed = clamp(horizontal / dt * .32, 7, 26);
+    const lift = state.vehicle !== "flight" ? 0 : dy > horizontal * .35 ? -7 : 3.8;
+    velocityX = Math.sin(yaw) * speed;
+    velocityY = lift;
+    velocityZ = -Math.cos(yaw) * speed;
+    rebound = { yaw, speed, lift, remaining: reboundDuration };
+    autopilot = null;
+    resumeThrottle = 0;
+    if (state.verticalLift) liftSuppressed = true;
+    state.verticalLift = false;
+    state.collisions += 1;
+    changeThrottle(1);
   }
 
   function edgeSpeed(position, velocity) {
@@ -1911,7 +2134,20 @@ function createFlight(island, lookElement) {
     for (const code of observedKeys) if (!keys.has(code)) observedKeys.delete(code);
     for (const code of keys) recordKey(code);
     resolveControlEdges();
-    if (autopilot && state.throttle !== autopilot.throttle) changeThrottle(autopilot.throttle);
+    const recovering = rebound;
+    const pilot = recovering ? null : autopilot;
+    if (liftButton.held) liftButton.seconds += dt;
+    const lift = !pilot && !recovering && !liftSuppressed && liftButton.held && liftButton.seconds + 1e-9 >= holdSeconds;
+    if (lift && !state.verticalLift) {
+      changeThrottle(1);
+      resumeThrottle = 0;
+      velocityX = 0;
+      velocityZ = 0;
+      ridePitch = 0;
+      appliedPitch = 0;
+    }
+    state.verticalLift = lift;
+    if (pilot && state.throttle !== pilot.throttle) changeThrottle(pilot.throttle);
     const usage = energyUse();
     const step = Math.min(charge / usage, dt);
     if (upward.held) upward.seconds += step;
@@ -1921,14 +2157,15 @@ function createFlight(island, lookElement) {
       - Number(downward.held && downward.seconds + 1e-9 >= holdSeconds), -1, 1);
     const turnRight = Math.max(rightHeld ? step : 0, rightTaps / 60);
     const turnLeft = Math.max(leftHeld ? step : 0, leftTaps / 60);
-    const turn = autopilot
-      ? clamp(wrapAngle(autopilot.yaw - camera.yaw), -.65 * step, .65 * step)
-      : mouseYaw + (turnRight - turnLeft + stickTurn * step) * 1.42;
+    const turn = recovering
+      ? clamp(wrapAngle(recovering.yaw - camera.yaw), -4.5 * step, 4.5 * step)
+      : pilot ? clamp(wrapAngle(pilot.yaw - camera.yaw), -.65 * step, .65 * step)
+        : mouseYaw + (turnRight - turnLeft + stickTurn * step) * 1.42;
     camera.yaw = wrapAngle(camera.yaw + turn);
     const absolutePitch = camera.pitch - appliedPitch;
-    const pitchInput = autopilot && autopilot.lookPitch !== null
-      ? clamp(autopilot.lookPitch - absolutePitch, -.60 * step, .60 * step)
-      : mousePitch + (autopilot ? 0 : vertical) * 1.15 * step;
+    const pitchInput = pilot && pilot.lookPitch !== null
+      ? clamp(pilot.lookPitch - absolutePitch, -.60 * step, .60 * step)
+      : mousePitch + (pilot || lift || recovering ? 0 : vertical) * 1.15 * step;
     const pitch = clamp(absolutePitch + pitchInput, -pitchLimit, pitchLimit);
     mouseYaw = 0;
     mousePitch = 0;
@@ -1940,19 +2177,22 @@ function createFlight(island, lookElement) {
     const z = camera.z;
     const fromSurface = surfaceAt(x, z);
     const clearanceFromSurface = y - fromSurface - clearance;
-    const targetY = autopilot ? clamp((autopilot.targetY - y) * .88, -14, 18) : vertical * 20;
+    const targetY = recovering ? recovering.lift
+      : lift ? 20 : pilot ? clamp((pilot.targetY - y) * .88, -14, 18) : vertical * 20;
     const requestedLift = targetY > .15 || (targetY >= -.05 && velocityY > .8);
     const car = state.vehicle === "car";
     const boat = state.vehicle === "boat";
     const onSurface = car || boat;
     const riding = onSurface && !requestedLift;
     const metersPerGear = car ? 11 : boat ? 9 : 20;
-    let forwardSpeed = state.throttle * metersPerGear;
-    if (autopilot && targetY > .15 && clearanceFromSurface < 24) {
+    let forwardSpeed = lift ? 0 : state.throttle * metersPerGear;
+    if (recovering) forwardSpeed = recovering.speed * (.52 + .48 * recovering.remaining / reboundDuration);
+    if (pilot && targetY > .15 && clearanceFromSurface < 24) {
       forwardSpeed = Math.min(forwardSpeed, 12 + .8 * Math.max(0, clearanceFromSurface));
     }
-    const targetX = edgeSpeed(camera.x, Math.sin(camera.yaw) * forwardSpeed);
-    const targetZ = edgeSpeed(camera.z, -Math.cos(camera.yaw) * forwardSpeed);
+    const driveYaw = recovering?.yaw ?? camera.yaw;
+    const targetX = edgeSpeed(camera.x, Math.sin(driveYaw) * forwardSpeed);
+    const targetZ = edgeSpeed(camera.z, -Math.cos(driveYaw) * forwardSpeed);
     const easing = 1 - Math.exp(-(state.throttle === 0 ? 9 : 3.1) * step);
     velocityX = approach(velocityX, targetX, easing);
     velocityY = approach(velocityY, riding ? 0 : targetY, 1 - Math.exp(-(riding || targetY === 0 ? 6 : 3.1) * step));
@@ -1965,15 +2205,18 @@ function createFlight(island, lookElement) {
     const stride = .42 * travel;
     const ride = !riding ? null : boat ? .18 + .17 * Math.sin(wave) :
       .10 + .15 * clamp(state.horizontalSpeed / 30, 0, 1) * Math.sin(stride);
-    let nextSurface = tryMove(nextX, nextY, nextZ, fromSurface, ride, step);
+    const landing = targetY < -.08 || (targetY <= .15 && velocityY < -.08);
+    let nextSurface = sweep(nextX, nextY, nextZ, fromSurface, ride, step, landing);
     if (nextSurface === null) {
-      nextSurface = tryMove(nextX, nextY, z, fromSurface, ride, step) ?? fromSurface;
-      nextSurface = tryMove(camera.x, nextY, nextZ, nextSurface, ride, step) ?? nextSurface;
-      if (camera.x === x && camera.z === z) tryMove(x, nextY, z, fromSurface, ride, step, Infinity);
+      nextSurface = surfaceAt(camera.x, camera.z);
+      startRebound(nextX - x, nextY - y, nextZ - z, step);
+    } else if (Math.abs(camera.y - nextY) > 1e-5) {
+      velocityY = 0;
     }
-    if (Math.abs(camera.x - nextX) > 1e-5) velocityX = 0;
-    if (Math.abs(camera.y - nextY) > 1e-5) velocityY = 0;
-    if (Math.abs(camera.z - nextZ) > 1e-5) velocityZ = 0;
+    if (recovering) {
+      recovering.remaining -= step;
+      if (recovering.remaining <= 0) rebound = null;
+    }
 
     const gap = camera.y - nextSurface - clearance;
     if (state.vehicle === "flight") {
@@ -2104,6 +2347,7 @@ uniform vec3 uCamera;
 uniform vec3 uLight;
 uniform vec4 uWeather;
 uniform vec4 uClimate;
+uniform vec3 uSeason;
 vec3 skyColor(vec3 ray){
   float up=clamp(ray.y,0.0,1.0);
   float sunAngle=max(dot(ray,uLight),0.0);
@@ -2117,6 +2361,9 @@ vec3 skyColor(vec3 ray){
   low=mix(low,vec3(.53,.59,.58),fog*fog*.83);
   low=mix(low,vec3(.61,.39,.24),gold*.72);
   high=mix(high,vec3(.095,.156,.283),gold*.45);
+  float cold=step(2.5,uSeason.x)*.41+uSeason.y*.29;
+  low=mix(low,vec3(.39,.51,.641),cold*(1.0-gold*.74));
+  high=mix(high,vec3(.048,.151,.319),cold*(1.0-gold*.58));
   vec3 result=mix(low,high,pow(up,.48));
   float glow=pow(sunAngle,7.0)*(.020+uWeather.w*(.17+gold*.22));
   vec3 warmer=mix(vec3(1.0,.64,.36),vec3(1.0,.44,.13),gold);
@@ -2170,6 +2417,7 @@ void main(){
   const dynamicLight = `
 uniform vec4 uBlast;
 uniform float uBlastPower;
+uniform vec4 uMuzzle;
 float skyShadow(vec2 world){
   if(uWeather.y<.34 || uWeather.y>.89 || uWeather.w<.33) return 1.0;
   vec2 p=(world+vec2(1.25,.48)*uWeather.x)*.0024;
@@ -2177,13 +2425,20 @@ float skyShadow(vec2 world){
   float density=smoothstep(.38,.77,uWeather.y);
   return 1.0-.39*density*smoothstep(.39,.70,canopy);
 }
+vec3 muzzleLight(vec3 position,vec3 n){
+  if(uMuzzle.w<=0.0) return vec3(0.0);
+  vec3 toward=uMuzzle.xyz-position;
+  float reach=max(0.0,1.0-dot(toward,toward)*.019);
+  float facing=.19+.81*max(0.0,dot(n,toward*inversesqrt(max(.001,dot(toward,toward)))));
+  return vec3(1.0,.58,.22)*(reach*reach*facing*uMuzzle.w);
+}
 vec3 blastLight(vec3 position,vec3 n){
-  if(uBlastPower<=0.0) return vec3(0.0);
+  if(uBlastPower<=0.0) return muzzleLight(position,n);
   vec3 toward=uBlast.xyz-position;
   float distance=length(toward);
   float falloff=max(0.0,1.0-distance/uBlast.w);
   float diffuse=.27+.73*max(0.0,dot(n,toward/max(.02,distance)));
-  return vec3(1.0,.45,.135)*(diffuse*falloff*falloff*uBlastPower);
+  return vec3(1.0,.45,.135)*(diffuse*falloff*falloff*uBlastPower)+muzzleLight(position,n);
 }`;
 
   const terrainProgram = program(worldVertex, `#version 300 es
@@ -2310,6 +2565,7 @@ void main(){
   float roughness=foliage ? .74 : .84;
   float metal=0.0;
   float cavity=1.0;
+  float snowCover=0.0;
   float slope=1.0-smoothstep(.35,.81,geometricNormal.y);
   float vegetation=smoothstep(.012,.052,base.g-max(base.r,base.b));
   float shore=(1.0-smoothstep(.4,2.7,vPosition.y))*(1.0-slope);
@@ -2441,6 +2697,23 @@ void main(){
       }
     }
   }
+  if(vPosition.y>uSeason.z-81.0 && (land || foliage || kind>6.5)){
+    float bank=noise2(vPosition.xz*.013+11.6);
+    float drift=(bank-.5)*61.0+uSeason.y*20.0;
+    float snowAltitude=smoothstep(uSeason.z-28.0,uSeason.z+47.0,vPosition.y+drift);
+    float shoulders=smoothstep(.17,.85,geometricNormal.y);
+    float exposure=dot(geometricNormal,normalize(vec3(-.58,.29,.49)));
+    float ridge=smoothstep(.45,.86,bank+exposure*.23);
+    float pockets=foliage ? shoulders*(.66+.29*bank) : mix(.10+ridge*.47,.98,shoulders);
+    float winter=step(2.5,uSeason.x);
+    snowCover=clamp(snowAltitude*pockets*(.81+.19*winter),0.0,1.0);
+    vec3 frost=mix(vec3(.535,.663,.744),vec3(.865,.899,.905),shoulders*.66+bank*.24);
+    float retainTexture=mix(.82+.18*cavity,1.0,smoothstep(65.0,230.0,distance));
+    base=mix(base,frost*retainTexture,snowCover);
+    roughness=mix(roughness,.73,snowCover);
+    normal=normalize(mix(normal,geometricNormal,snowCover*.56));
+    cavity=mix(cavity,.96,snowCover);
+  }
   roughness=max(roughness,mix(.27,.68,smoothstep(.08,.6,footprint)));
 
   float incidence=dot(normal,uLight);
@@ -2458,7 +2731,7 @@ void main(){
     illumination=mix(diffuse,smoothstep(-.27,.82,incidence),.32);
     float halo=fifth(max(dot(-view,uLight),0.0));
     float thickness=max(-incidence,.0)*(.58+halo*.42);
-    transmitted=base*vec3(.96,1.10,.39)*thickness*sunAtten*mix(.13,.72,sunlight);
+    transmitted=base*vec3(.96,1.10,.39)*thickness*sunAtten*mix(.13,.72,sunlight)*(1.0-snowCover*.82);
     ambient*=mix(.76,1.0,skyWeight);
   }
   vec3 result=base*(1.0-metal*.68)*(ambient+key*(illumination*sunlight))+transmitted;
@@ -2785,7 +3058,19 @@ uniform sampler2D uGlow;
 uniform vec4 uWeather;
 uniform vec4 uClimate;
 uniform vec3 uCamera;
+uniform vec3 uSeason;
 ${noise}
+float flakes(vec2 uv, vec2 scale, float speed, float depth){
+  vec2 p=uv*scale;
+  p.x+=uWeather.x*(.19+uClimate.y*.73)*depth+sin(uv.y*5.0+uWeather.x*.62)*.38;
+  p.y+=uWeather.x*speed;
+  vec2 cell=floor(p);
+  vec2 center=vec2(hash2(cell+7.34),hash2(cell+17.21))*.63+.185;
+  float visible=step(1.0-uSeason.y*.57,hash2(cell+4.8));
+  float radius=length((fract(p)-center)*vec2(.94,1.13));
+  float snow=1.0-smoothstep(.025,.136,radius);
+  return snow*visible;
+}
 void main(){
   vec3 base=texture(uScene,vUv).rgb;
   vec4 clouds=texture(uClouds,vUv);
@@ -2803,6 +3088,12 @@ void main(){
             *smoothstep(.08,.62,drop.y)*(1.0-smoothstep(.69,.98,drop.y));
     float belowClouds=1.0-smoothstep(410.0,548.0,uCamera.y);
     color=mix(color,vec3(.51,.64,.76),streak*uWeather.z*belowClouds*.52);
+  }
+  if(uSeason.y>.025 && uCamera.y<592.0){
+    float nearFlakes=flakes(vUv,vec2(34.0,20.0),2.08,1.18);
+    float farFlakes=flakes(vUv+vec2(3.1,.08),vec2(71.0,46.0),2.71,.65);
+    float carry=(1.0-smoothstep(451.0,592.0,uCamera.y))*smoothstep(.025,.36,uSeason.y);
+    color=mix(color,vec3(.79,.86,.92),(nearFlakes*.76+farFlakes*.36)*carry);
   }
   color=color*(1.0+uClimate.z*.20)+vec3(.018,.027,.044)*uClimate.z;
   vec2 center=(vUv-.5)*vec2(1.0,.87);
@@ -2881,14 +3172,19 @@ void main(){
   float distance=length(center-uCamera);
   vec3 t=uRight, b=uUp;
   vec2 scale=vec2(size);
-  if(kind<.5){
+  if(kind<.5 || kind>5.5){
     vec2 velocity=vec2(dot(aVelocity.xyz,uRight),dot(aVelocity.xyz,uUp));
     float speed=length(velocity);
-    velocity=speed>.001?velocity/speed:vec2(1.0,0.0);
-    t=uRight*velocity.x+uUp*velocity.y;
-    b=uUp*velocity.x-uRight*velocity.y;
-    scale=vec2(max(.54,speed*.032),max(size*.84,distance*uPixelSize*1.65));
-    center-=t*scale.x*.46;
+    vec2 direction=speed>.028?velocity/speed:normalize(vec2(-1.0,.56));
+    t=uRight*direction.x+uUp*direction.y;
+    b=uUp*direction.x-uRight*direction.y;
+    if(kind<.5){
+      scale=vec2(max(.65,speed*.035),max(size*.88,distance*uPixelSize*1.76));
+      center-=t*scale.x*.46;
+    }else{
+      scale*=vec2(1.28,1.03)*mix(.84,1.11,life);
+      center+=aVelocity.xyz*min(.14,life*.28);
+    }
   }else if(kind<1.5 || (kind>4.5 && kind<5.5)){
     t=vec3(1,0,0);
     b=vec3(0,0,1);
@@ -2921,13 +3217,27 @@ void main(){
   float alpha=0.0, energy=0.0;
   vec3 color=vec3(.7,.84,.87);
   if(kind<.5){
-    float line=1.0-smoothstep(.15,.97,abs(vUv.y));
-    float tail=smoothstep(-1.0,.12,vUv.x)*(1.0-smoothstep(.57,.99,vUv.x));
-    float core=(1.0-smoothstep(.04,.29,abs(vUv.y)))*tail;
-    outColor=vec4((vec3(.29,.83,1.0)*line*.53+vec3(.78,.95,1.0)*core*.8)*tail*range,0.0);
+    float line=1.0-smoothstep(.12,.97,abs(vUv.y));
+    float tail=smoothstep(-1.0,.13,vUv.x)*(1.0-smoothstep(.57,.99,vUv.x));
+    float core=(1.0-smoothstep(.045,.29,abs(vUv.y)))*tail;
+    outColor=vec4((vec3(1.0,.32,.062)*line*.49+vec3(1.0,.91,.62)*core*.91)*tail*range,0.0);
     return;
   }
   if(radius>1.0) discard;
+  if(kind>5.5){
+    float angle=atan(vUv.y,vUv.x+.0001);
+    float lobes=.57+.15*sin(angle*5.0+life*2.3)+.12*cos(angle*8.0-life*.68);
+    float pulse=1.0-smoothstep(.21,1.0,life);
+    float flame=1.0-smoothstep(lobes*.30,lobes,radius);
+    float tips=max(0.0,cos(angle*3.0+life*1.7));
+    float spikes=(1.0-smoothstep(.18,.94,radius))*tips*tips*tips;
+    float halo=(1.0-smoothstep(.09,.95,radius))*.36;
+    float hot=1.0-smoothstep(.05,.43,length(vUv*vec2(.91,1.18)));
+    vec3 color=vec3(1.0,.22,.018)*(flame*.57+spikes*.34+halo)
+      +vec3(1.0,.79,.30)*flame*.62+vec3(1.0,.975,.80)*hot*.94;
+    outColor=vec4(color*pulse*range,0.0);
+    return;
+  }
   if(kind<1.5){
     float wobble=noise2(vUv*10.0+vEffect.z*.29)*.085;
     float edge=abs(radius-.79+wobble);
@@ -3173,7 +3483,7 @@ void main(){}
     }else{
       body(0,0,[[-1.0,0],[-.76,.42],[-.36,.60],[.50,.54],[.77,.32],[.83,0]],9,ceramic);
       body(0,0,[[-.34,.60],[-.12,.58]],9,accent);
-      body(0,0,[[.52,.52],[.69,.38]],9,amber,1);
+      body(0,0,[[.43,.547],[.72,.37]],9,amber,1);
     }
     return {vertices:new Float32Array(vertices),indices:new Uint16Array(indices)};
   }
@@ -3230,7 +3540,7 @@ void main(){}
     gl.bufferData(gl.ARRAY_BUFFER,group.data.subarray(0,group.count*group.fields*4),gl.STREAM_DRAW);
   }
 
-  function renderActors(actors,camera,view,matrix,weather,climate) {
+  function renderActors(actors,camera,view,matrix,weather,climate,season) {
     const {solid,effects}=actorResources;
     for(const group of solid)group.count=0;
     effects.count=0;
@@ -3249,13 +3559,14 @@ void main(){}
       }else if(actor.kind==='blast'){
         writeActor(effects,actor,3,progress);
         if(actor.y-world.heightAt(actor.x,actor.z)<actor.size*.85) writeActor(effects,actor,5,progress);
-      }else if(actor.kind==='spark'||actor.kind==='round'){
-        writeActor(effects,actor,actor.kind==='round'?0:4,progress);
+      }else if(actor.kind==='spark'||actor.kind==='round'||actor.kind==='muzzle'){
+        const kind=actor.kind==='round'?0:actor.kind==='muzzle'?6:4;
+        writeActor(effects,actor,kind,progress);
       }
     }
     if(solid.some(group=>group.count>0)){
       gl.useProgram(probeProgram.result);
-      statusUniforms(probeProgram.uniforms,camera,weather,climate);
+      statusUniforms(probeProgram.uniforms,camera,weather,climate,season);
       gl.uniformMatrix4fv(probeProgram.uniforms.uMatrix,false,matrix);
       for(const group of solid){
         if(!group.count)continue;
@@ -3451,19 +3762,26 @@ void main(){}
     gl.uniform1i(uniform, index);
   }
 
-  function nearestFlash(actors,camera){
-    let nearest=null, distance=480**2;
+  function nearestLights(actors,camera){
+    let flash=null, muzzle=null, distance=480**2;
     for(const actor of actors){
+      if(actor.kind==='muzzle' && actor.age<actor.ttl && (!muzzle || actor.age<muzzle.age)) muzzle=actor;
       if(actor.kind!=='blast' || actor.age>.54) continue;
       const squared=(actor.x-camera.x)**2+(actor.y-camera.y)**2+(actor.z-camera.z)**2;
       if(squared>=distance) continue;
       distance=squared;
-      nearest=actor;
+      flash=actor;
     }
-    return nearest;
+    return {flash,muzzle};
   }
 
-  function effectLightUniforms(uniforms, flash){
+  function effectLightUniforms(uniforms,{flash,muzzle}){
+    if(muzzle){
+      const phase=Math.max(0,1-muzzle.age/muzzle.ttl);
+      gl.uniform4f(uniforms.uMuzzle,muzzle.x,muzzle.y,muzzle.z,phase*phase*2.1);
+    }else{
+      gl.uniform4f(uniforms.uMuzzle,0,0,0,0);
+    }
     if(!flash){
       gl.uniform1f(uniforms.uBlastPower,0);
       return;
@@ -3472,11 +3790,12 @@ void main(){}
     gl.uniform1f(uniforms.uBlastPower,Math.pow(1-flash.age/.54,2)*2.5);
   }
 
-  function statusUniforms(uniforms, camera, weather, climate) {
+  function statusUniforms(uniforms, camera, weather, climate, season) {
     gl.uniform3f(uniforms.uCamera, camera.x, camera.y, camera.z);
     gl.uniform3fv(uniforms.uLight, light);
     gl.uniform4fv(uniforms.uWeather, weather);
     gl.uniform4fv(uniforms.uClimate, climate);
+    gl.uniform3fv(uniforms.uSeason, season);
   }
 
   function viewUniforms(uniforms, basis, aspect) {
@@ -3604,8 +3923,10 @@ void main(){}
     const matrix = multiply(projection, viewMatrix);
     const weather = [environment.time, environment.cloud, environment.rain, environment.sun];
     const climate = [environment.fog || 0, environment.wind ?? .32, environment.flash || 0, environment.warmth ?? .30];
+    const seasonIndex = environment.seasonIndex ?? 1;
+    const season = [seasonIndex, environment.snow ?? 0, environment.snowline ?? (seasonIndex === 3 ? 230 : 530)];
     const visible = selectTiles(camera, view, aspect, elapsed);
-    const flash = nearestFlash(actors, camera);
+    const activeLights = nearestLights(actors, camera);
     const castShadows = environment.sun > .13 && updateShadow(camera);
 
     bindTarget(scene);
@@ -3614,15 +3935,15 @@ void main(){}
     gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.bindVertexArray(fullVao);
     gl.useProgram(skyProgram.result);
-    statusUniforms(skyProgram.uniforms, camera, weather, climate);
+    statusUniforms(skyProgram.uniforms, camera, weather, climate, season);
     viewUniforms(skyProgram.uniforms, view, aspect);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     gl.enable(gl.DEPTH_TEST);
     gl.useProgram(terrainProgram.result);
     const terrainUniforms = terrainProgram.uniforms;
-    statusUniforms(terrainUniforms, camera, weather, climate);
-    effectLightUniforms(terrainUniforms,flash);
+    statusUniforms(terrainUniforms, camera, weather, climate, season);
+    effectLightUniforms(terrainUniforms,activeLights);
     gl.uniformMatrix4fv(terrainUniforms.uMatrix, false, matrix);
     if (shadowMatrix) gl.uniformMatrix4fv(terrainUniforms.uShadowMatrix, false, shadowMatrix);
     gl.uniform1f(terrainUniforms.uShadows, castShadows ? 1 : 0);
@@ -3646,21 +3967,21 @@ void main(){}
     drawMesh(river);
 
     gl.useProgram(seaProgram.result);
-    statusUniforms(seaProgram.uniforms, camera, weather, climate);
-    effectLightUniforms(seaProgram.uniforms,flash);
+    statusUniforms(seaProgram.uniforms, camera, weather, climate, season);
+    effectLightUniforms(seaProgram.uniforms,activeLights);
     gl.uniformMatrix4fv(seaProgram.uniforms.uMatrix, false, matrix);
     gl.uniform4fv(seaProgram.uniforms.uGroundBounds, groundBounds);
     bindTexture(0, ground, seaProgram.uniforms.uGround);
     bindTexture(1, surfaceAtlas, seaProgram.uniforms.uSurfaceGrain);
     gl.bindVertexArray(seaVao);
     gl.drawElements(gl.TRIANGLES, seaIndices.length, gl.UNSIGNED_SHORT, 0);
-    if (actors.length) renderActors(actors, camera, view, matrix, weather, climate);
+    if (actors.length) renderActors(actors, camera, view, matrix, weather, climate, season);
 
     bindTarget(clouds);
     gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(fullVao);
     gl.useProgram(cloudProgram.result);
-    statusUniforms(cloudProgram.uniforms, camera, weather, climate);
+    statusUniforms(cloudProgram.uniforms, camera, weather, climate, season);
     viewUniforms(cloudProgram.uniforms, view, aspect);
     gl.uniform2f(cloudProgram.uniforms.uClip, near, far);
     gl.uniform3f(cloudProgram.uniforms.uCascade,cascade.x,cascade.y,cascade.z);
@@ -3682,6 +4003,7 @@ void main(){}
     bindTexture(2, glow.color, compositeProgram.uniforms.uGlow);
     gl.uniform4fv(compositeProgram.uniforms.uWeather, weather);
     gl.uniform4fv(compositeProgram.uniforms.uClimate, climate);
+    gl.uniform3fv(compositeProgram.uniforms.uSeason, season);
     gl.uniform3f(compositeProgram.uniforms.uCamera, camera.x, camera.y, camera.z);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
@@ -3963,7 +4285,7 @@ return createMinimap;
 })();
 
 const createWeather = (() => {
-function createWeather(seed) {
+function createWeather(seed, seasonIndex = seed & 3) {
   const profiles = [
     { mode: "晴朗", cloud: .21, rain: 0, sun: .94, fog: .025, wind: .18, warmth: .14 },
     { mode: "多云", cloud: .74, rain: 0, sun: .51, fog: .11, wind: .35, warmth: .03 },
@@ -3972,8 +4294,21 @@ function createWeather(seed) {
     { mode: "雷暴", cloud: .99, rain: 1, sun: .085, fog: .37, wind: .95, warmth: 0 },
     { mode: "金色阳光", cloud: .32, rain: 0, sun: 1, fog: .13, wind: .29, warmth: 1 },
   ];
+  const seasonal = [
+    { 2:{ mode:"春雨", rain:.58, fog:.37, warmth:.09 }, 3:{ mode:"晨雾", fog:.86, warmth:.12 } },
+    { 2:{ mode:"阵雨", rain:.86, wind:.63 }, 4:{ mode:"夏季雷暴" } },
+    { 2:{ mode:"秋雨", rain:.59, fog:.39, wind:.62 }, 3:{ mode:"秋雾", fog:.96, warmth:.13 },
+      5:{ mode:"金色阳光", warmth:1, cloud:.24 } },
+    { 0:{ sun:.71, warmth:.035 }, 1:{ fog:.18, warmth:0 },
+      2:{ mode:"阵雪", rain:0, snow:.62, fog:.22, wind:.49 },
+      3:{ mode:"雪雾", rain:0, snow:.20, fog:.69 },
+      4:{ mode:"风雪", rain:0, snow:1, fog:.53, warmth:0, wind:.90 },
+      5:{ warmth:.61, sun:.86 } },
+  ][seasonIndex];
+  for (let i = 0; i < profiles.length; i++) Object.assign(profiles[i], { snow:0 }, seasonal[i]);
   const storm = profiles[4];
-  const weatherFields = ["cloud", "rain", "sun", "fog", "wind", "warmth"];
+  const snowline = [485, 530, 424, 218][seasonIndex];
+  const weatherFields = ["cloud", "rain", "sun", "fog", "wind", "warmth", "snow"];
   const cycleLength = profiles.length;
   const cycleOrders = [];
   const windAtMinute = [0];
@@ -4026,8 +4361,10 @@ function createWeather(seed) {
     const blend = smoothing(progress);
 
     out.time = time;
+    out.seasonIndex = seasonIndex;
+    out.snowline = snowline;
     for (const key of weatherFields) out[key] = previous[key] + (target[key] - previous[key]) * blend;
-    out.flash = target === storm ? stormFlash(minute, secondsIntoMinute) : 0;
+    out.flash = target === storm && !storm.snow ? stormFlash(minute, secondsIntoMinute) : 0;
 
     // Integrate the wind curve so the cloud field moves continuously through changes in wind.
     while (windAtMinute.length <= minute) {
@@ -4197,24 +4534,42 @@ function createGameplay(island, flight) {
 
   function fire(kind) {
     const bomb = kind === "bomb";
-    const speed = bomb ? 31 : 188;
-    const pitch = bomb ? clamp(camera.pitch, -0.68, 0.48) + 0.24 : camera.pitch;
-    const x = Math.sin(camera.yaw) * Math.cos(pitch);
-    const y = Math.sin(pitch);
-    const z = -Math.cos(camera.yaw) * Math.cos(pitch);
-    const muzzle = bomb ? 2 : 1.45;
+    const sinYaw = Math.sin(camera.yaw), cosYaw = Math.cos(camera.yaw);
+    const pitch = camera.pitch;
+    const cosPitch = Math.cos(pitch), sinPitch = Math.sin(pitch);
+    const ahead = [sinYaw * cosPitch, sinPitch, -cosYaw * cosPitch];
+    const speed = bomb ? 116 + flight.state.horizontalSpeed * 0.65 : 188;
+    const muzzle = bomb ? 2.8 : 1.45;
+    const elevation = 27 + clamp(pitch, -0.72, 0.62) * 29;
     shots.push({
-      kind, x: camera.x + x * muzzle, y: camera.y + y * muzzle, z: camera.z + z * muzzle,
-      vx: x * speed, vy: y * speed + (bomb ? 9 : 0), vz: z * speed,
-      size: bomb ? 0.30 : 0.135, age: 0, ttl: bomb ? 16 : 1.8, yaw: camera.yaw
+      kind,
+      x: camera.x + (bomb ? sinYaw : ahead[0]) * muzzle,
+      y: camera.y + (bomb ? 0.38 : ahead[1] * muzzle),
+      z: camera.z + (bomb ? -cosYaw : ahead[2]) * muzzle,
+      vx: (bomb ? sinYaw : ahead[0]) * speed,
+      vy: bomb ? elevation : ahead[1] * speed,
+      vz: (bomb ? -cosYaw : ahead[2]) * speed,
+      size: bomb ? 0.47 : 0.135, age: 0, ttl: bomb ? 16 : 1.8, yaw: camera.yaw
     });
-    if (bomb) state.bombs -= 1;
-    else state.rounds -= 1;
+    if (bomb) {
+      state.bombs -= 1;
+    } else {
+      state.rounds -= 1;
+      // Place the first-person flash just below and right of the aiming ray.
+      const roll = camera.roll ?? 0;
+      const side = 0.30 * Math.cos(roll) - 0.275 * Math.sin(roll);
+      const lift = -0.30 * Math.sin(roll) - 0.275 * Math.cos(roll);
+      effect("muzzle",
+        camera.x + ahead[0] * 2.25 + cosYaw * side - sinYaw * sinPitch * lift,
+        camera.y + ahead[1] * 2.25 + cosPitch * lift,
+        camera.z + ahead[2] * 2.25 + sinYaw * side + cosYaw * sinPitch * lift,
+        0.34, 0.074, ahead);
+    }
   }
 
-  function effect(kind, x, y, z, size, ttl) {
+  function effect(kind, x, y, z, size, ttl, direction = [0, 0, 0]) {
     if (effects.length >= 54) effects.shift();
-    effects.push({ kind, x, y, z, size, age: 0, ttl });
+    effects.push({ kind, x, y, z, size, age: 0, ttl, vx: direction[0], vy: direction[1], vz: direction[2] });
   }
 
   function destroy(probe, x, y, z) {
@@ -4289,7 +4644,10 @@ function createGameplay(island, flight) {
         const ground = surface(x, z);
         const target = probes.find(probe => probe.cooldown <= 0 &&
           Math.hypot(probe.x - x, probe.y - y, probe.z - z) < probe.size + shot.size);
-        if (target || y <= ground || island.hitScenery?.(x, y, z) || island.blocked?.(x, y, z)) {
+        const scenery = island.solidAt
+          ? island.solidAt(x, y, z, shot.size)
+          : island.hitScenery?.(x, y, z) || island.blocked?.(x, y, z);
+        if (target || y <= ground || scenery) {
           hit = true;
           if (target) destroy(target, x, y, z);
           const wet = !target && Number.isFinite(water) && y <= water + 0.35;
@@ -4359,9 +4717,10 @@ const ui = Object.fromEntries([
   "dialog-copy", "resume", "restart", "heading", "altitude", "speed", "charge",
   "charge-fill", "charge-time", "mode", "condition", "weather-countdown",
   "stick-pad", "pad-hover", "gauge", "minimap", "vehicle", "mission-note", "impact-halo",
-  "auto-flight", "auto-label", "bomb-fire", "gun-fire", "bomb-ammo", "gun-ammo"
+  "auto-flight", "auto-label", "bomb-fire", "gun-fire", "bomb-ammo", "gun-ammo", "season"
 ].map(id => [id, document.getElementById(id)]));
 
+const seasons = ["春季", "夏季", "秋季", "冬季"];
 const directions = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"];
 const step = 1 / 60;
 const environment = {};
@@ -4432,7 +4791,8 @@ function updateHUD() {
   const transport = { flight: "喷气背包", car: "陆地汽车", boat: "快艇" };
   const idle = vehicle === "flight" ? "悬停" : "停车";
   ui.vehicle.textContent = transport[vehicle];
-  ui.mode.textContent = throttle > 0 ? "前进 ×" + throttle : throttle < 0 ? "倒退 ×1" : idle;
+  ui.mode.textContent = state.verticalLift ? "垂直上升" :
+    throttle > 0 ? "前进 ×" + throttle : throttle < 0 ? "倒退 ×1" : idle;
   ui["pad-hover"].textContent = idle;
   ui["pad-hover"].setAttribute("aria-label", idle + "或恢复");
   const { bombs, rounds, autoMode, status, impact } = game.state;
@@ -4446,7 +4806,7 @@ function updateHUD() {
   ui["impact-halo"].style.opacity = Math.min(impact * 0.95, 0.68);
   ui["pad-hover"].setAttribute("aria-pressed", String(throttle === 0));
   const cloudPosition = camera.y > 350 && camera.y < 528 ? " · 云层内" : camera.y >= 528 ? " · 云层上方" : "";
-  ui.condition.textContent = environment.mode + cloudPosition;
+  ui.condition.textContent = seasons[environment.seasonIndex] + " · " + environment.mode + cloudPosition;
   ui["weather-countdown"].textContent = "下次 " + clock(Math.ceil(environment.nextEvent));
   if (phase !== "loading") minimap.draw(camera, game.navigation(), game.actors);
 }
@@ -4505,10 +4865,11 @@ function setupIsland(seed) {
   island = createIsland(seed);
   renderer.setIsland(island);
   minimap.setIsland(island);
-  weather = createWeather(island.seed);
+  weather = createWeather(island.seed, island.seasonIndex);
   flight = createFlight(island, view);
   game = createGameplay(island, flight);
   ui.seed.textContent = seedLabel(island.seed);
+  ui.season.textContent = seasons[island.seasonIndex];
   const start = island.start;
   preview = {
     x:start.x - Math.sin(start.yaw) * 120,
@@ -4524,6 +4885,7 @@ function setupIsland(seed) {
 
 function beginGeneration(seed, focus) {
   ui.seed.textContent = "正在生成";
+  ui.season.textContent = "";
   ui.loading.textContent = "正在生成海岛地形和航线";
   setPhase("loading", false);
   requestAnimationFrame(() => setTimeout(() => {
@@ -4583,7 +4945,9 @@ function frame(now) {
       accumulator += Math.min(delta / 1000, 0.125);
       while (accumulator >= step && !flight.state.ended) {
         game.navigate(step);
+        const collisions = flight.state.collisions;
         flight.update(step);
+        if (flight.state.collisions !== collisions) game.stopAuto("碰撞回弹 · 已切回一档");
         if (!flight.state.ended) game.update(step);
         accumulator -= step;
       }
