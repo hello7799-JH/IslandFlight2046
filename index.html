@@ -854,6 +854,16 @@ function createIsland(inputSeed) {
     if (riverPoint && riverPoint.distance < riverPoint.width * 1.65) {
       color = rgbMix([0.109, 0.151, 0.095], color, fade(0.74, 1.65, riverPoint.distance / riverPoint.width));
     }
+    if (seasonIndex === 0 && y > 5 && slope < 0.25) {
+      const nearby = flowersByTile.get(tileId(x, z));
+      if (nearby) for (const patch of nearby) {
+        const dx = x - patch.x, dz = z - patch.z;
+        const across = (dx * patch.cosine + dz * patch.sine) / patch.radius;
+        const along = (dz * patch.cosine - dx * patch.sine) / (patch.radius * 0.68);
+        const edge = 1 - fade(0.30, 1, Math.hypot(across, along));
+        if (edge > 0) color = rgbMix(color, wildflowers[patch.type], edge * 0.20);
+      }
+    }
     return color;
   }
 
@@ -1227,8 +1237,56 @@ function createIsland(inputSeed) {
     }
   }
 
-  function shapeTree(mesh, tree, detail, floor, articulated, sprays, sprayBudget) {
-    const { x, y, z, size, color, turn: angle, broadleaf, key } = tree;
+  const blossomTints = [[0.82, 0.35, 0.48], [0.82, 0.51, 0.55], [0.80, 0.72, 0.53]];
+  function flowerHead(mesh, x, y, z, size, color, key, phase, tilt, detail) {
+    const turnX = Math.cos(phase), turnZ = Math.sin(phase);
+    const vertical = Math.sin(tilt), lean = Math.cos(tilt);
+    const normal = [turnZ * vertical, lean, -turnX * vertical];
+    const base = vertex(mesh, [x, y, z], normal, [0.62, 0.37, 0.10], 1);
+    const petals = detail ? 5 : 4;
+    const tip = (angle, radius, curl) => {
+      const u = Math.cos(angle) * size * radius;
+      const v = Math.sin(angle) * size * radius;
+      return [x + u * turnX - v * turnZ * lean + curl * normal[0],
+        y + v * vertical + curl * normal[1], z + u * turnZ + v * turnX * lean + curl * normal[2]];
+    };
+    for (let i = 0; i < petals; i++) {
+      const angle = i * TAU / petals;
+      const length = mix(0.80, 1.17, hash(key, i, 265));
+      const luminosity = mix(0.77, 1.16, hash(key, i, 266));
+      const tint = color.map(channel => channel * luminosity);
+      const start = vertex(mesh, tip(angle - 0.40, 0.76 * length, size * 0.13), normal, tint, 1);
+      vertex(mesh, tip(angle + 0.05, length, size * 0.31), normal, tint, 1);
+      vertex(mesh, tip(angle + 0.43, 0.78 * length, size * 0.19), normal, tint, 1);
+      mesh.indices.push(base, start + 1, start, base, start + 2, start + 1);
+    }
+  }
+
+  function crownBlooms(mesh, x, y, z, spread, rise, tone, key, phase, detail, count, budget) {
+    const main = blossomTints[tone];
+    const offset = 0.64 + hash(key, 0, 267) * 0.25;
+    for (let i = 0; i < count && budget.remaining > 0; i++) {
+      const heading = phase + i * 2.399 + (hash(key, i, 268) - 0.5) * 0.48;
+      const dx = Math.cos(heading), dz = Math.sin(heading);
+      const distance = spread * mix(0.76, 1.08, hash(key, i, 269));
+      const px = x + dx * distance;
+      const py = y + rise * (hash(key, i, 270) * 0.51 - 0.26);
+      const pz = z + dz * distance;
+      const radius = Math.max(0.13, Math.min(0.34, spread * 0.18));
+      if (detail) {
+        flowerHead(mesh, px, py, pz, radius * offset, main, key * 5 + i, heading, 0.81 + i * 0.14, true);
+        flowerHead(mesh, px + dx * radius * 0.78, py + radius * 0.64, pz + dz * radius * 0.78,
+          radius * 0.74, main, key * 5 + i + 1, heading + 1.1, 1.13, false);
+      } else {
+        crown(mesh, px, py, pz, radius * 1.18, radius * 1.52, main, key * 5 + i, heading, 4, false);
+      }
+      budget.remaining--;
+    }
+  }
+
+  function shapeTree(mesh, tree, detail, floor, articulated, sprays, sprayBudget, blossomBudget) {
+    const { x, y, z, size, color, turn: angle, broadleaf, key, blossom } = tree;
+    const flowering = mesh && blossom >= 0;
     const coast = y < 33;
     const leanAngle = coast ? -0.54 + angle * 0.18 : angle;
     const lean = size * (coast ? 0.17 : 0.085) * mix(0.62, 1.45, hash(key, 0, 150));
@@ -1250,6 +1308,12 @@ function createIsland(inputSeed) {
           green, key, angle, 6, false);
         crown(mesh, x + Math.cos(angle) * size * 0.25, y + size * 0.60, z + Math.sin(angle) * size * 0.25,
           size * 0.24 * canopyScale, size * 0.28 * canopyScale, color, key + 12, angle + 0.4, 5, false);
+        if (flowering) {
+          crownBlooms(mesh, x + leanX * 0.56, y + size * 0.71, z + leanZ * 0.50, size * 0.36, size * 0.39,
+            blossom, key, angle, false, 4, blossomBudget);
+          crownBlooms(mesh, x + Math.cos(angle) * size * 0.25, y + size * 0.60, z + Math.sin(angle) * size * 0.25,
+            size * 0.24, size * 0.28, blossom, key + 6, angle + 0.4, false, 3, blossomBudget);
+        }
       } else {
         for (let tier = 0; tier < 3; tier++) {
           const at = 0.42 + tier * 0.213;
@@ -1264,6 +1328,8 @@ function createIsland(inputSeed) {
       branch(mesh, [root, trunk(0.48), trunk(0.70)], [size * 0.044, size * 0.025, size * 0.012], 6, bark, angle);
       crown(mesh, x + leanX * 0.66, y + size * 0.81, z + leanZ * 0.66, size * 0.235 * canopyScale, size * 0.31 * canopyScale,
         green, key, angle, 6, true);
+      if (flowering) crownBlooms(mesh, x + leanX * 0.66, y + size * 0.81, z + leanZ * 0.66,
+        size * 0.235, size * 0.31, blossom, key, angle, true, 3, blossomBudget);
       const limbs = articulated ? 5 : 3;
       for (let limb = 0; limb < limbs; limb++) {
         const axis = angle + limb * 2.399 + hash(key, limb, 152) * 0.58;
@@ -1286,6 +1352,8 @@ function createIsland(inputSeed) {
         const edgeWidth = width * (sprays ? 0.89 : 0.96);
         crown(mesh, crownX, y + size * level, crownZ, edgeWidth, width * 0.79,
           tint, key + limb * 13 + 3, axis, 5, articulated);
+        if (flowering) crownBlooms(mesh, crownX, y + size * level, crownZ, edgeWidth,
+          width * 0.79, blossom, key + 17 + limb * 12, axis, true, 3, blossomBudget);
         if (sprays && sprayBudget.remaining > 0 && (limb % 2 === 0 || limb === 1 && articulated)) {
           leafSpray(mesh, crownX, y + size * level, crownZ, width, width * 0.82, tint,
             key + limb * 14, axis + (limb % 2 ? -0.47 : 0.54), false);
@@ -1329,6 +1397,41 @@ function createIsland(inputSeed) {
   function tileId(x, z) {
     return Math.floor((z + edge) / tileSize) * tileCount + Math.floor((x + edge) / tileSize);
   }
+  const flowerPatches = [];
+  const flowersByTile = new Map();
+  const wildflowers = [[0.48, 0.123, 0.62], [0.70, 0.39, 0.064], [0.65, 0.58, 0.41]];
+  if (seasonIndex === 0) {
+    for (let key = 0; key < 520 && flowerPatches.length < 27; key++) {
+      const seedPoint = worldPoint(mix(-1320, 1320, hash(key, 0, 263)), mix(-1450, 1420, hash(key, 1, 263)));
+      const { x, z } = seedPoint;
+      const y = heightAt(x, z);
+      if (y < 15 || y > 248) continue;
+      const radius = mix(15, 24, hash(key, 2, 263));
+      const river = riverNear(x, z);
+      const road = roadNear(x, z);
+      if (river && river.distance < river.width + radius + 3.5 || road && road.distance < radius + 7
+        || ruins.some((r) => Math.hypot(r.x - x, r.z - z) < radius + 25)
+        || flowerPatches.some((p) => Math.hypot(p.x - x, p.z - z) < 83)) continue;
+      const slope = terrainNormal(x, z)[1];
+      if (slope < 0.82 || slope > 0.994) continue;
+      const aspect = hash(key, 3, 263) * TAU;
+      const type = Math.min(2, Math.floor(hash(key, 4, 263) * 3));
+      flowerPatches.push({ x, y, z });
+      const shape = { x, z, radius, key, type, angle: aspect, cosine: Math.cos(aspect), sine: Math.sin(aspect) };
+      const left = Math.floor((x - radius + edge) / tileSize);
+      const right = Math.floor((x + radius + edge) / tileSize);
+      const top = Math.floor((z - radius + edge) / tileSize);
+      const bottom = Math.floor((z + radius + edge) / tileSize);
+      for (let row = top; row <= bottom; row++) {
+        for (let col = left; col <= right; col++) {
+          const id = row * tileCount + col;
+          if (!flowersByTile.has(id)) flowersByTile.set(id, []);
+          flowersByTile.get(id).push(shape);
+        }
+      }
+    }
+  }
+
   function roadVertex(index, side) {
     const point = road[index];
     const a = road[Math.max(0, index - 1)];
@@ -1617,6 +1720,44 @@ function createIsland(inputSeed) {
     }
   }
 
+  function drawWildflowers(mesh, tile, detail, ground) {
+    const patches = flowersByTile.get(tile.id);
+    if (!patches) return;
+    const inside = (x, z) => Math.abs(x - tile.x) <= tileSize / 2 && Math.abs(z - tile.z) <= tileSize / 2;
+    for (const patch of patches) {
+      const count = 112;
+      for (let i = 0; i < count; i++) {
+        if (!detail && i % 3 !== 0) continue;
+        const radial = Math.sqrt(hash(patch.key + 1, i, 272));
+        const phase = hash(patch.key, i, 273) * TAU;
+        const a = Math.cos(phase) * radial * patch.radius;
+        const b = Math.sin(phase) * radial * patch.radius * 0.68;
+        const x = patch.x + a * patch.cosine - b * patch.sine;
+        const z = patch.z + a * patch.sine + b * patch.cosine;
+        if (!inside(x, z)) continue;
+        const floor = ground(x, z);
+        if (floor < 3 || Math.abs(ground(x + 0.82, z) - floor) + Math.abs(ground(x, z + 0.82) - floor) > 1.4) continue;
+        const stem = mix(0.36, 0.87, hash(patch.key, i, 274));
+        const wind = patch.angle + hash(patch.key + 2, i, 274) * 0.53;
+        const dx = Math.cos(wind), dz = Math.sin(wind);
+        const stalkX = x + dx * 0.19 * stem;
+        const stalkZ = z + dz * 0.19 * stem;
+        if (detail) {
+          const green = [0.073, 0.18, 0.06];
+          const blade = 0.031;
+          face(mesh, [[x - dz * blade, floor - 0.037, z + dx * blade], [stalkX, floor + stem, stalkZ],
+            [x + dz * blade, floor - 0.037, z - dx * blade]], green, 1);
+          face(mesh, [[x, floor + stem * 0.27, z], [x + dz * stem * 0.33, floor + stem * 0.58, z - dx * stem * 0.33],
+            [x + dx * stem * 0.12, floor + stem * 0.43, z + dz * stem * 0.12]], green, 1);
+        }
+        const size = mix(0.105, 0.232, hash(patch.key, i, 275));
+        const tone = hash(patch.key, i, 276) < 0.89 ? patch.type : (patch.type + 1) % 3;
+        flowerHead(mesh, stalkX, floor + stem, stalkZ, size * (detail ? 1 : 1.18),
+          wildflowers[tone], patch.key * 113 + i, wind, mix(0.35, 0.94, hash(patch.key, i, 277)), detail);
+      }
+    }
+  }
+
   function buildTile(tile, detail) {
     const mesh = builder();
     mesh.captureSolids = !detail;
@@ -1675,11 +1816,14 @@ function createIsland(inputSeed) {
     const articulatedShare = tile.trees.length <= 149 ? 1 : 100 / tile.trees.length;
     const sprayShare = Math.min(1, 124 / Math.max(1, tile.trees.length));
     const sprayBudget = { remaining: 215 };
+    const floweringCount = seasonIndex === 0 ? tile.trees.reduce((count, tree) => count + (tree.blossom >= 0 ? 1 : 0), 0) : 0;
+    const blossomAllowance = Math.min(detail ? 15 : 7, Math.floor((detail ? 192 : 100) / Math.max(1, floweringCount)));
     for (const tree of tile.trees) {
       const articulated = hash(tree.key, tile.id, 207) < articulatedShare;
       const sprays = hash(tree.key, tile.id, 226) < sprayShare;
       const floor = renderedGround(tree.x, tree.z);
-      shapeTree(mesh, tree, detail, floor, articulated, sprays, sprayBudget);
+      shapeTree(mesh, tree, detail, floor, articulated, sprays, sprayBudget,
+        tree.blossom >= 0 ? { remaining: blossomAllowance } : null);
       if (!detail) shapeTree(null, tree, true, floor, articulated, sprays, { remaining: 0 });
     }
     drawRoad(mesh, tile, segments, startX, startZ, renderedGround);
@@ -1690,6 +1834,7 @@ function createIsland(inputSeed) {
       if (tileId(ruins[i].x, ruins[i].z) === tile.id) localProps(mesh, i, detail);
     }
     scenery(mesh, tile, detail, renderedGround);
+    if (seasonIndex === 0) drawWildflowers(mesh, tile, detail, renderedGround);
     return finish(mesh);
   }
   const tiles = [];
@@ -1722,10 +1867,13 @@ function createIsland(inputSeed) {
           if (slope < 0.73 || (stream && stream.distance < stream.width + 3.5)
             || (track && track.distance < 9) || ruins.some((r) => Math.hypot(px - r.x, pz - r.z) < 35)) continue;
           const broadleaf = py < 225 && hash(a, b, 61) < 0.62;
+          const bloomChance = seasonIndex === 0 && broadleaf && py < 198
+            ? mix(0.09, 0.36, fade(0.23, 0.68, noise(px, pz, 266, 278))) : 0;
+          const blossom = bloomChance > 0 && hash(a, b, 279) < bloomChance ? Math.floor(hash(a, b, 280) * 3) : -1;
           const color = treeColor(px, py, pz, broadleaf, hash(a, b, 58));
           const crown = mix(0.82, 1.24, cluster);
           tile.trees.push({ x: px, y: py - 0.22, z: pz, color, size: crown * mix(3.6, 13.6, hash(a, b, 59)),
-            turn: hash(a, b, 60) * TAU, broadleaf, key: a + b * 293 });
+            turn: hash(a, b, 60) * TAU, broadleaf, blossom, key: a + b * 293 });
         }
       }
       tile.coarse = buildTile(tile, false);
@@ -1797,7 +1945,7 @@ function createIsland(inputSeed) {
   return {
     // Conservative envelope of the bounded terrain terms plus the tallest built prop.
     seed, seasonIndex, collisionCeiling: 930, heightAt, surfaceAt, waterAt, blocked, solidAt, hitScenery, start,
-    tiles, water: finish(riverMesh),
+    tiles, water: finish(riverMesh), flowerPatches,
     makeFine: (tile) => buildTile(tile, true),
     landmarks: { waterfall, ruins, river, road },
     probeSites: placeProbes()
@@ -2348,6 +2496,7 @@ uniform vec3 uLight;
 uniform vec4 uWeather;
 uniform vec4 uClimate;
 uniform vec3 uSeason;
+uniform vec2 uStorm;
 vec3 skyColor(vec3 ray){
   float up=clamp(ray.y,0.0,1.0);
   float sunAngle=max(dot(ray,uLight),0.0);
@@ -2364,6 +2513,8 @@ vec3 skyColor(vec3 ray){
   float cold=step(2.5,uSeason.x)*.41+uSeason.y*.29;
   low=mix(low,vec3(.39,.51,.641),cold*(1.0-gold*.74));
   high=mix(high,vec3(.048,.151,.319),cold*(1.0-gold*.58));
+  low=mix(low,vec3(.210,.266,.349),uStorm.x*.76);
+  high=mix(high,vec3(.036,.059,.105),uStorm.x*.77);
   vec3 result=mix(low,high,pow(up,.48));
   float glow=pow(sunAngle,7.0)*(.020+uWeather.w*(.17+gold*.22));
   vec3 warmer=mix(vec3(1.0,.64,.36),vec3(1.0,.44,.13),gold);
@@ -2911,8 +3062,8 @@ float density(vec3 point){
   shape=shape*.66+noise2(p*2.63+shear*1.61+19.0)*.25
         +noise2(p*6.1+shear*2.3+3.0)*.09;
   float edge=smoothstep(.0,.20,altitude)*(1.0-smoothstep(.57,1.0,altitude));
-  float threshold=mix(.786,.417,pow(uWeather.y,1.12));
-  return smoothstep(threshold,threshold+.25,shape+(edge-.7)*.17)*edge;
+  float threshold=mix(.786,.417,pow(uWeather.y,1.12))-.080*uStorm.x;
+  return smoothstep(threshold,threshold+.25,shape+(edge-.7)*.17)*edge*(1.0+uStorm.x*.29);
 }
 
 float sceneRayDepth(vec3 ray){
@@ -2923,7 +3074,7 @@ float sceneRayDepth(vec3 ray){
 vec3 lightningBolt(vec3 ray,float sceneDepth){
   if(uClimate.z<=.013) return vec3(0.0);
   float slot=floor(uWeather.x/12.0);
-  float heading=slot*2.399963+3.4;
+  float heading=slot*2.399963+3.4+uStorm.y*.77;
   vec2 normal=vec2(cos(heading),sin(heading));
   vec2 across=vec2(-normal.y,normal.x);
   float facing=dot(normal,ray.xz);
@@ -2934,7 +3085,7 @@ vec3 lightningBolt(vec3 ray,float sceneDepth){
   float height=point.y;
   if(height<12.0 || height>438.0) return vec3(0.0);
   float strand=(height-12.0)/426.0;
-  float lateral=dot(point.xz,across);
+  float lateral=dot(point.xz,across)-uStorm.y*289.0;
   float segment=strand*13.0;
   float first=hash2(vec2(floor(segment),slot));
   float second=hash2(vec2(floor(segment)+1.0,slot));
@@ -3008,6 +3159,9 @@ void main(){
   warm=mix(warm,vec3(.57,.62,.69),uWeather.z*.57)+vec3(.105,.067,.013)*uWeather.w;
   vec3 shade=mix(vec3(.30,.37,.47),vec3(.112,.147,.223),uWeather.z);
   shade=mix(shade,vec3(.38,.27,.28),uClimate.w*.34);
+  warm=mix(warm,vec3(.395,.467,.557),uStorm.x*.75);
+  shade=mix(shade,vec3(.062,.084,.127),uStorm.x*.81);
+  shade+=vec3(.072,.103,.183)*uClimate.z*uStorm.x;
   float silver=pow(max(dot(ray,uLight),0.0),8.0)*uWeather.w;
   for(int i=0;i<steps;i++){
     float t=hitNear+(float(i)+offset)*stepLength;
@@ -3089,7 +3243,7 @@ void main(){
     float belowClouds=1.0-smoothstep(410.0,548.0,uCamera.y);
     color=mix(color,vec3(.51,.64,.76),streak*uWeather.z*belowClouds*.52);
   }
-  if(uSeason.y>.025 && uCamera.y<592.0){
+  if(uSeason.x>2.5 && uSeason.y>.025 && uCamera.y<592.0){
     float nearFlakes=flakes(vUv,vec2(34.0,20.0),2.08,1.18);
     float farFlakes=flakes(vUv+vec2(3.1,.08),vec2(71.0,46.0),2.71,.65);
     float carry=(1.0-smoothstep(451.0,592.0,uCamera.y))*smoothstep(.025,.36,uSeason.y);
@@ -3117,6 +3271,7 @@ layout(location=3) in float aTrim;
 layout(location=4) in vec4 aActor;
 layout(location=5) in vec4 aPhase;
 uniform mat4 uMatrix;
+uniform float uActorKind;
 out vec3 vPosition;
 out vec3 vNormal;
 out vec3 vColor;
@@ -3124,9 +3279,26 @@ flat out vec2 vLamp;
 vec3 turn(vec3 p){
   return vec3(p.x*aPhase.x-p.z*aPhase.y,p.y,p.x*aPhase.y+p.z*aPhase.x);
 }
+vec3 tilt(vec3 p){
+  float c=cos(aPhase.w), s=sin(aPhase.w);
+  return vec3(p.x,p.y*c-p.z*s,p.y*s+p.z*c);
+}
 void main(){
-  vPosition=aActor.xyz+turn(aPosition)*aActor.w;
-  vNormal=turn(aNormal);
+  vec3 position=aPosition, normal=aNormal;
+  if(uActorKind>2.5 && uActorKind<4.5){
+    float bird=1.0-step(3.5,uActorKind);
+    float hinge=mix(.20,.14,bird);
+    float span=max(0.0,abs(position.x)-hinge);
+    float bank=sin(aPhase.z*mix(89.0,8.4,bird)+aActor.x*.064+aActor.z*.014);
+    float lift=mix(.31,.87,bird)*bank;
+    position.y+=span*lift;
+    position.x-=sign(position.x)*span*abs(lift)*.22;
+    normal=normalize(vec3(normal.x-sign(position.x)*normal.y*lift*.6,normal.y,normal.z));
+  }else if(uActorKind>4.5){
+    position.x+=sin(aPhase.z*14.0-position.z*5.0)*smoothstep(.14,1.5,position.z)*.25;
+  }
+  vPosition=aActor.xyz+turn(tilt(position))*aActor.w;
+  vNormal=turn(tilt(normal));
   vColor=aColor;
   vLamp=vec2(aTrim,aPhase.z);
   gl_Position=uMatrix*vec4(vPosition,1.0);
@@ -3137,6 +3309,7 @@ in vec3 vNormal;
 in vec3 vColor;
 flat in vec2 vLamp;
 out vec4 outColor;
+uniform float uActorKind;
 ${atmosphere}
 void main(){
   vec3 eye=uCamera-vPosition;
@@ -3147,6 +3320,18 @@ void main(){
   float rim=pow(1.0-max(dot(n,view),0.0),3.0);
   vec3 lit=vColor*(vec3(.23,.30,.38)+vec3(1.0,.83,.66)*lightFactor*uWeather.w*.98);
   vec3 glint=reflect(-view,n);
+  if(uActorKind>2.5){
+    float day=.50+.50*uWeather.w;
+    vec3 wildlife=vColor*(vec3(.32,.39,.47)+lightFactor*vec3(.58,.51,.43)*day);
+    if(uActorKind>4.5){
+      float glimmer=min(.23,pow(max(dot(glint,uLight),0.0),10.0)*.40);
+      wildlife+=vec3(.27,.36,.38)*(rim*.18+glimmer)*day;
+    }else if(uActorKind>3.5 && vLamp.x>.5){
+      wildlife+=vec3(.15,.17,.17)*(.55+rim*.45);
+    }
+    outColor=vec4(aerial(wildlife,-view,distance),1.0);
+    return;
+  }
   lit+=pow(max(dot(glint,uLight),0.0),29.0)*vec3(.72,.69,.56)*uWeather.w*.26;
   lit+=skyColor(glint)*(.07+rim*.25);
   lit+=step(.5,vLamp.x)*vColor*(.88+.42*sin(vLamp.y*5.4));
@@ -3480,10 +3665,48 @@ void main(){}
       }
       body(0,-.43,[[.015,.26],[.16,.23],[.18,0]],10,seam,0,true);
       body(0,-.46,[[.155,.17],[.186,.14],[.19,0]],10,lightBlue,1,true);
-    }else{
+    }else if(type===2){
       body(0,0,[[-1.0,0],[-.76,.42],[-.36,.60],[.50,.54],[.77,.32],[.83,0]],9,ceramic);
       body(0,0,[[-.34,.60],[-.12,.58]],9,accent);
       body(0,0,[[.43,.547],[.72,.37]],9,amber,1);
+    }else if(type===3){
+      const ivory=[.73,.74,.70], ash=[.32,.32,.30], tip=[.115,.116,.115];
+      body(0,0,[[-.48,0],[-.25,.087],[-.06,.154],[.26,.147],[.45,.075],[.57,0]],6,ivory,0,true);
+      body(0,0,[[.47,.06],[.62,.036],[.78,0]],5,[.46,.29,.091],0,true);
+      for(const side of [-1,1]){
+        const at=(x,y,z)=>[side*x,y,z];
+        const shoulder=at(.12,.02,-.24), elbow=at(.59,.052,-.36);
+        const crest=at(.88,.018,-.27), end=at(1.37,.006,-.08);
+        const underTip=at(1.08,-.052,.135), tail=at(.65,-.047,.24);
+        const root=at(.095,-.052,.28);
+        const wing=[shoulder,elbow,crest,tail,root];
+        face(side>0?wing.slice().reverse():wing, ash);
+        const primaries=[crest,end,underTip,tail];
+        face(side>0?primaries.slice().reverse():primaries,tip);
+        face([at(.05,.012,.29),at(.22,-.012,.63),at(.11,-.02,.67),at(.018,-.01,.45)],ash);
+      }
+    }else if(type===4){
+      const coffee=[.092,.06,.028], gold=[.69,.37,.043], film=[.25,.35,.36];
+      body(0,0,[[-.63,0],[-.45,.22],[-.02,.29],[.22,.26],[.40,.18],[.47,0]],6,coffee,0,true);
+      body(0,0,[[-.46,.227],[-.31,.255]],6,gold,0,true);
+      body(0,0,[[-.18,.279],[-.025,.299]],6,gold,0,true);
+      for(const side of [-1,1]){
+        face([[side*.12,.14,-.09],[side*.86,.13,-.33],[side*.79,.15,.13],[side*.26,.16,.21]],film,1);
+      }
+    }else{
+      const silver=[.32,.39,.40], dorsal=[.105,.17,.185], fins=[.18,.25,.255];
+      body(0,0,[[-1.14,0],[-.82,.106],[-.37,.24],[.21,.29],[.6,.22],[.85,.087],[.99,0]],8,silver,0,true);
+      face([[-.073,.22,-.48],[.014,.56,-.14],[.051,.23,.32]],dorsal);
+      face([[0,.066,.93],[0,.39,1.82],[0,.006,1.59],[0,-.34,1.77],[0,-.06,.93]],dorsal);
+      for(const side of [-1,1]) face([[side*.15,-.047,-.56],[side*.36,-.06,-.06],[side*.18,-.08,.15]],fins);
+    }
+    const fullLength = type === 3 ? 2.74 : type === 4 ? 1.10 : type === 5 ? 2.81 : 1;
+    if (type >= 3) {
+      for (let i = 0; i < vertices.length; i += 10) {
+        vertices[i] /= fullLength;
+        vertices[i+1] /= fullLength;
+        vertices[i+2] /= fullLength;
+      }
     }
     return {vertices:new Float32Array(vertices),indices:new Uint16Array(indices)};
   }
@@ -3502,9 +3725,9 @@ void main(){}
   }
 
   function makeActorResources(){
-    const solid=[0,1,2].map(type=>{
+    const solid=[0,1,2,3,4,5].map(type=>{
       const mesh=upload(actorShape(type));
-      return {...attachActorBuffer(mesh.vao,2),mesh};
+      return {...attachActorBuffer(mesh.vao,2),mesh,type};
     });
     const vao=gl.createVertexArray();
     const quad=gl.createBuffer();
@@ -3527,7 +3750,7 @@ void main(){}
     data.set([actor.x,actor.y,actor.z,actor.size],offset);
     if(group.fields===2){
       const yaw=(actor.yaw || 0)+(actor.kind==='bomb'?(actor.age || 0)*3.6:0);
-      data.set([Math.cos(yaw),Math.sin(yaw),actor.age || 0,0],offset+4);
+      data.set([Math.cos(yaw),Math.sin(yaw),actor.age || 0,actor.pitch || 0],offset+4);
     }else{
       data.set([fx,progress,actor.age || 0,0,actor.vx || 0,actor.vy || 0,actor.vz || 0,0],offset+4);
     }
@@ -3540,14 +3763,21 @@ void main(){}
     gl.bufferData(gl.ARRAY_BUFFER,group.data.subarray(0,group.count*group.fields*4),gl.STREAM_DRAW);
   }
 
-  function renderActors(actors,camera,view,matrix,weather,climate,season) {
+  function renderActors(actors,camera,view,matrix,weather,climate,season,storm) {
     const {solid,effects}=actorResources;
     for(const group of solid)group.count=0;
     effects.count=0;
     for(const actor of actors){
       const deltaX=actor.x-camera.x, deltaY=actor.y-camera.y, deltaZ=actor.z-camera.z;
-      if(deltaX*deltaX+deltaY*deltaY+deltaZ*deltaZ>3100**2) continue;
+      const distanceSquared=deltaX*deltaX+deltaY*deltaY+deltaZ*deltaZ;
+      if(distanceSquared>3100**2) continue;
       if(deltaX*view.forward[0]+deltaY*view.forward[1]+deltaZ*view.forward[2]<-Math.max(8,actor.size*1.6)) continue;
+      const ambient=actor.kind==='bird'?3:actor.kind==='bee'?4:actor.kind==='fish'?5:0;
+      if(ambient){
+        const range=ambient===3?820:ambient===4?29:166;
+        if(distanceSquared<range**2) writeActor(solid[ambient],actor);
+        continue;
+      }
       if(actor.kind==='probe'||actor.kind==='bomb'){
         writeActor(solid[actor.kind==='bomb'?2:actor.air?1:0],actor);
         continue;
@@ -3566,11 +3796,12 @@ void main(){}
     }
     if(solid.some(group=>group.count>0)){
       gl.useProgram(probeProgram.result);
-      statusUniforms(probeProgram.uniforms,camera,weather,climate,season);
+      statusUniforms(probeProgram.uniforms,camera,weather,climate,season,storm);
       gl.uniformMatrix4fv(probeProgram.uniforms.uMatrix,false,matrix);
       for(const group of solid){
         if(!group.count)continue;
         bindActorDraw(group);
+        gl.uniform1f(probeProgram.uniforms.uActorKind,group.type);
         gl.drawElementsInstanced(gl.TRIANGLES,group.mesh.count,group.mesh.type,0,group.count);
       }
     }
@@ -3790,12 +4021,13 @@ void main(){}
     gl.uniform1f(uniforms.uBlastPower,Math.pow(1-flash.age/.54,2)*2.5);
   }
 
-  function statusUniforms(uniforms, camera, weather, climate, season) {
+  function statusUniforms(uniforms, camera, weather, climate, season, storm) {
     gl.uniform3f(uniforms.uCamera, camera.x, camera.y, camera.z);
     gl.uniform3fv(uniforms.uLight, light);
     gl.uniform4fv(uniforms.uWeather, weather);
     gl.uniform4fv(uniforms.uClimate, climate);
     gl.uniform3fv(uniforms.uSeason, season);
+    gl.uniform2fv(uniforms.uStorm, storm);
   }
 
   function viewUniforms(uniforms, basis, aspect) {
@@ -3924,7 +4156,9 @@ void main(){}
     const weather = [environment.time, environment.cloud, environment.rain, environment.sun];
     const climate = [environment.fog || 0, environment.wind ?? .32, environment.flash || 0, environment.warmth ?? .30];
     const seasonIndex = environment.seasonIndex ?? 1;
-    const season = [seasonIndex, environment.snow ?? 0, environment.snowline ?? (seasonIndex === 3 ? 230 : 530)];
+    const snowfall = seasonIndex === 3 ? environment.snow ?? 0 : 0;
+    const season = [seasonIndex, snowfall, environment.snowline ?? (seasonIndex === 3 ? 230 : 530)];
+    const storm = [environment.stormCloud ?? 0, environment.lightningX ?? 0];
     const visible = selectTiles(camera, view, aspect, elapsed);
     const activeLights = nearestLights(actors, camera);
     const castShadows = environment.sun > .13 && updateShadow(camera);
@@ -3935,14 +4169,14 @@ void main(){}
     gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.bindVertexArray(fullVao);
     gl.useProgram(skyProgram.result);
-    statusUniforms(skyProgram.uniforms, camera, weather, climate, season);
+    statusUniforms(skyProgram.uniforms, camera, weather, climate, season, storm);
     viewUniforms(skyProgram.uniforms, view, aspect);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     gl.enable(gl.DEPTH_TEST);
     gl.useProgram(terrainProgram.result);
     const terrainUniforms = terrainProgram.uniforms;
-    statusUniforms(terrainUniforms, camera, weather, climate, season);
+    statusUniforms(terrainUniforms, camera, weather, climate, season, storm);
     effectLightUniforms(terrainUniforms,activeLights);
     gl.uniformMatrix4fv(terrainUniforms.uMatrix, false, matrix);
     if (shadowMatrix) gl.uniformMatrix4fv(terrainUniforms.uShadowMatrix, false, shadowMatrix);
@@ -3967,7 +4201,7 @@ void main(){}
     drawMesh(river);
 
     gl.useProgram(seaProgram.result);
-    statusUniforms(seaProgram.uniforms, camera, weather, climate, season);
+    statusUniforms(seaProgram.uniforms, camera, weather, climate, season, storm);
     effectLightUniforms(seaProgram.uniforms,activeLights);
     gl.uniformMatrix4fv(seaProgram.uniforms.uMatrix, false, matrix);
     gl.uniform4fv(seaProgram.uniforms.uGroundBounds, groundBounds);
@@ -3975,13 +4209,13 @@ void main(){}
     bindTexture(1, surfaceAtlas, seaProgram.uniforms.uSurfaceGrain);
     gl.bindVertexArray(seaVao);
     gl.drawElements(gl.TRIANGLES, seaIndices.length, gl.UNSIGNED_SHORT, 0);
-    if (actors.length) renderActors(actors, camera, view, matrix, weather, climate, season);
+    if (actors.length) renderActors(actors, camera, view, matrix, weather, climate, season, storm);
 
     bindTarget(clouds);
     gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(fullVao);
     gl.useProgram(cloudProgram.result);
-    statusUniforms(cloudProgram.uniforms, camera, weather, climate, season);
+    statusUniforms(cloudProgram.uniforms, camera, weather, climate, season, storm);
     viewUniforms(cloudProgram.uniforms, view, aspect);
     gl.uniform2f(cloudProgram.uniforms.uClip, near, far);
     gl.uniform3f(cloudProgram.uniforms.uCascade,cascade.x,cascade.y,cascade.z);
@@ -4307,12 +4541,14 @@ function createWeather(seed, seasonIndex = seed & 3) {
   ][seasonIndex];
   for (let i = 0; i < profiles.length; i++) Object.assign(profiles[i], { snow:0 }, seasonal[i]);
   const storm = profiles[4];
+  const winter = seasonIndex === 3;
   const snowline = [485, 530, 424, 218][seasonIndex];
-  const weatherFields = ["cloud", "rain", "sun", "fog", "wind", "warmth", "snow"];
+  const weatherFields = ["rain", "sun", "fog", "wind", "warmth"];
   const cycleLength = profiles.length;
   const cycleOrders = [];
   const windAtMinute = [0];
   const unit = 1 / 4294967296;
+  const mix = (before, after, amount) => amount === 1 ? after : before + (after - before) * amount;
 
   function random(index, salt) {
     let value = seed ^ Math.imul(index + 1, 0x9e3779b1) ^ salt;
@@ -4343,12 +4579,19 @@ function createWeather(seed, seasonIndex = seed & 3) {
     return t * t * (3 - 2 * t);
   }
 
-  function stormFlash(minute, secondsIntoMinute) {
+  function stormStrength(profile, minute) {
+    return profile === storm ? .50 + .50 * random(minute, 0xa4b1c923) * unit : 0;
+  }
+
+  function readLightning(minute, secondsIntoMinute, out) {
     const slot = Math.floor(secondsIntoMinute / 12);
-    if (slot === 0) return 0;
-    const value = random(minute * 5 + slot, 0x0f6c72c5) * unit;
-    const age = secondsIntoMinute - (slot * 12 + 1.2 + value * 7);
-    return smoothing(age / .063) * (1 - smoothing((age - .063) / .46)) * (.76 + .24 * value);
+    if (slot === 0) return;
+    const strike = minute * 5 + slot;
+    const delay = random(strike, 0x0f6c72c5) * unit;
+    const age = secondsIntoMinute - (slot * 12 + 1.2 + delay * 7);
+    const peak = .16 + .84 * random(strike, 0xfe731250) * unit;
+    out.flash = smoothing(age / .063) * (1 - smoothing((age - .063) / .46)) * peak;
+    out.lightningX = random(strike, 0x5e62aa0f) * unit * 2 - 1;
   }
 
   function read(flightSeconds, out) {
@@ -4356,15 +4599,25 @@ function createWeather(seed, seasonIndex = seed & 3) {
     const minute = Math.floor(time / 60);
     const secondsIntoMinute = time - minute * 60;
     const target = modeAt(minute);
-    const previous = minute ? modeAt(minute - 1) : target;
+    const previousMinute = Math.max(0, minute - 1);
+    const previous = modeAt(previousMinute);
     const progress = Math.min(1, secondsIntoMinute / 10);
     const blend = smoothing(progress);
+    const previousStorm = stormStrength(previous, previousMinute);
+    const targetStorm = stormStrength(target, minute);
+    const previousCloud = previous === storm ? .75 + .24 * previousStorm : previous.cloud;
+    const targetCloud = target === storm ? .75 + .24 * targetStorm : target.cloud;
 
     out.time = time;
     out.seasonIndex = seasonIndex;
     out.snowline = snowline;
-    for (const key of weatherFields) out[key] = previous[key] + (target[key] - previous[key]) * blend;
-    out.flash = target === storm && !storm.snow ? stormFlash(minute, secondsIntoMinute) : 0;
+    for (const key of weatherFields) out[key] = mix(previous[key], target[key], blend);
+    out.cloud = mix(previousCloud, targetCloud, blend);
+    out.stormCloud = mix(previousStorm, targetStorm, blend);
+    out.snow = winter ? mix(previous.snow, target.snow, blend) : 0;
+    out.flash = 0;
+    out.lightningX = 0;
+    if (target === storm && !winter) readLightning(minute, secondsIntoMinute, out);
 
     // Integrate the wind curve so the cloud field moves continuously through changes in wind.
     while (windAtMinute.length <= minute) {
@@ -4711,6 +4964,161 @@ function createGameplay(island, flight) {
 return createGameplay;
 })();
 
+const createWildlife = (() => {
+function createWildlife(island) {
+  const circle = Math.PI * 2;
+  let seed = (island.seed ^ 0xa81f39d7) >>> 0 || 1;
+  function random() {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return (seed >>> 0) / 4294967296;
+  }
+
+  const flocks = [];
+  const swarms = [];
+  const leaps = [];
+  const visible = [];
+  const {start} = island;
+  const reach = (x, z, camera) => Math.hypot(x - camera.x, z - camera.z);
+
+  function flock(x, z, y) {
+    const phase = random() * circle;
+    const radius = 76 + random() * 78;
+    const speed = (random() < .5 ? -1 : 1) * (.064 + random() * .035);
+    const members = Array.from({length:7 + Math.floor(random() * 4)}, (_, i) => ({
+      kind:"bird", x:0, y:0, z:0, yaw:0, pitch:0, size:1.28 + random() * .54,
+      age:0, ttl:1, trim:random() * 3,
+      side:(i === 0 ? 0 : (i % 2 === 0 ? 1 : -1)) * (Math.ceil(i / 2) * (4.6 + random() * 2.6)),
+      trail:i * 3.25 + random() * 4
+    }));
+    flocks.push({x,z,y,phase,radius,speed,members});
+  }
+
+  const aheadX = Math.sin(start.yaw), aheadZ = -Math.cos(start.yaw);
+  const frontX = start.x + aheadX * 290;
+  const frontZ = start.z + aheadZ * 290;
+  flock(frontX, frontZ, Math.max(start.y + 8, island.surfaceAt(frontX, frontZ) + 84));
+  for (let i = 0; i < 4; i++) {
+    const angle = i * circle / 4 + random() * .9;
+    const radius = 480 + random() * 840;
+    const x = Math.sin(angle) * radius;
+    const z = Math.cos(angle) * radius;
+    flock(x, z, island.surfaceAt(x, z) + 63 + random() * 125);
+  }
+
+  function swarm(site) {
+    const phase = random() * circle;
+    const members = Array.from({length:4 + Math.floor(random() * 2)}, () => ({
+      kind:"bee", x:0, y:0, z:0, yaw:0, pitch:0, size:.045 + random() * .02,
+      age:0, ttl:1, turn:random() * circle, radius:.34 + random() * 1.02,
+      speed:3.5 + random() * 2.5, lift:random() * .78
+    }));
+    swarms.push({...site,phase,members});
+  }
+  if (island.seasonIndex === 0) {
+    for (const site of island.flowerPatches.filter((_, index) => index % 2 === 0)) swarm(site);
+  } else if (island.seasonIndex !== 3) {
+    const road = island.landmarks.road;
+    for (let i = 1; i <= 9; i++) {
+      const index = Math.floor((road.length - 2) * i / 10);
+      const before = road[index - 1], point = road[index], after = road[index + 1];
+      const angle = Math.atan2(after.x - before.x, before.z - after.z);
+      const offset = (random() < .5 ? -1 : 1) * (8 + random() * 9);
+      const x = point.x + Math.cos(angle) * offset;
+      const z = point.z + Math.sin(angle) * offset;
+      const y = island.heightAt(x, z);
+      if (y > 3 && island.waterAt(x, z) === null && !island.solidAt(x, y + 1.5, z, 1.4)) swarm({x,y,z});
+    }
+  }
+
+  for (let sector = 0; sector < 14; sector++) {
+    const angle = (sector + random() * .78) * circle / 14;
+    for (let r = 1740; r > 650; r -= 30) {
+      const x = Math.sin(angle) * r, z = Math.cos(angle) * r;
+      const depth = island.heightAt(x, z);
+      if (depth > -16 && depth < -6 && island.waterAt(x, z) === 0) {
+        const yaw = angle + (random() - .5) * 1.8;
+        const period = 16 + random() * 15;
+        const offset = random() * period;
+        const fish = {kind:"fish",x,y:0,z,yaw,pitch:0,size:.43 + random() * .25,age:0,ttl:1.14};
+        const foam = {kind:"splash",x,y:.19,z,size:.75,age:0,ttl:.52};
+        leaps.push({x,z,dx:Math.sin(yaw)*5.1,dz:-Math.cos(yaw)*5.1,period,offset,fish,foam});
+        break;
+      }
+    }
+  }
+
+  function read(camera, time, gameActors) {
+    visible.length = 0;
+    if (gameActors) visible.push(...gameActors);
+    for (const group of flocks) {
+      if (reach(group.x, group.z, camera) > 1190 || Math.abs(group.y - camera.y) > 440) continue;
+      const theta = group.phase + time * group.speed;
+      const sign = Math.sign(group.speed);
+      const yaw = Math.atan2(Math.cos(theta) * sign, Math.sin(theta) * sign * .62);
+      const dx = Math.sin(yaw), dz = -Math.cos(yaw);
+      const cx = group.x + Math.sin(theta) * group.radius;
+      const cz = group.z + Math.cos(theta) * group.radius * .62;
+      const clearance = Math.max(island.surfaceAt(cx, cz), island.surfaceAt(cx - dx * 38, cz - dz * 38)) + 31;
+      const altitude = Math.max(group.y + Math.sin(theta * 2) * 23, clearance);
+      for (const bird of group.members) {
+        const spacing = bird.side + Math.sin(time * .74 + bird.trim) * 2.5;
+        bird.x = cx - dx * bird.trail - dz * spacing;
+        bird.y = altitude + Math.sin(bird.trim + theta * 2) * 7;
+        bird.z = cz - dz * bird.trail + dx * spacing;
+        bird.yaw = yaw + Math.sin(time * .67 + bird.trim) * .12;
+        bird.pitch = .065 * Math.cos(theta * 2 + bird.trim);
+        bird.age = time + bird.trim;
+        visible.push(bird);
+      }
+    }
+
+    for (const swarm of swarms) {
+      if (reach(swarm.x, swarm.z, camera) > 13 || Math.abs(swarm.y + 1.5 - camera.y) > 6) continue;
+      for (const bee of swarm.members) {
+        const theta = bee.turn + time * bee.speed;
+        const drift = swarm.phase + time * .73;
+        bee.x = swarm.x + Math.cos(drift) * .72 + Math.sin(theta) * bee.radius;
+        bee.y = swarm.y + .82 + bee.lift + Math.sin(theta * 2 + bee.turn) * .24;
+        bee.z = swarm.z + Math.sin(drift) * .72 + Math.cos(theta) * bee.radius;
+        bee.yaw = Math.atan2(Math.cos(theta), Math.sin(theta));
+        bee.age = time + bee.turn;
+        visible.push(bee);
+      }
+    }
+
+    for (const event of leaps) {
+      if (reach(event.x, event.z, camera) > 215 || Math.abs(camera.y) > 122) continue;
+      const {fish,foam} = event;
+      const tick = (time + event.offset) % event.period;
+      if (tick < fish.ttl) {
+        const t = tick / fish.ttl;
+        fish.x = event.x + event.dx*t;
+        fish.y = .10 + 7.1*t*(1-t);
+        fish.z = event.z + event.dz*t;
+        fish.pitch = Math.atan2(7.1*(1-2*t), Math.hypot(event.dx,event.dz));
+        fish.age = tick;
+        visible.push(fish);
+      }
+      const landed = tick >= fish.ttl;
+      const splashAge = landed ? tick - fish.ttl : tick;
+      if (splashAge < foam.ttl) {
+        foam.x = event.x + (landed ? event.dx : 0);
+        foam.z = event.z + (landed ? event.dz : 0);
+        foam.age = splashAge;
+        visible.push(foam);
+      }
+    }
+    return visible;
+  }
+
+  return {read};
+}
+
+return createWildlife;
+})();
+
 const view = document.getElementById("view");
 const ui = Object.fromEntries([
   "intro", "seed", "loading", "takeoff", "hud", "pause", "dialog-layer", "dialog-title",
@@ -4732,6 +5140,7 @@ let runningStick;
 let island;
 let flight;
 let game;
+let wildlife;
 let renderer;
 let minimap;
 let weather;
@@ -4868,6 +5277,7 @@ function setupIsland(seed) {
   weather = createWeather(island.seed, island.seasonIndex);
   flight = createFlight(island, view);
   game = createGameplay(island, flight);
+  wildlife = createWildlife(island);
   ui.seed.textContent = seedLabel(island.seed);
   ui.season.textContent = seasons[island.seasonIndex];
   const start = island.start;
@@ -4891,7 +5301,7 @@ function beginGeneration(seed, focus) {
   requestAnimationFrame(() => setTimeout(() => {
     try {
       setupIsland(seed);
-      renderer.render(preview, environment, 900, game.actors);
+      renderScene(preview, 900);
       setPhase("ready", focus);
       needsRedraw = false;
     } catch (error) {
@@ -4933,6 +5343,10 @@ function tuneResolution(now, delta) {
   resolutionFast = 0;
 }
 
+function renderScene(camera, height) {
+  renderer.render(camera, environment, height, wildlife.read(camera, environment.time, game.actors));
+}
+
 function frame(now) {
   requestAnimationFrame(frame);
   if (!flight || phase === "loading" || phase === "error" || document.hidden) return;
@@ -4952,14 +5366,14 @@ function frame(now) {
         accumulator -= step;
       }
       updateWeather(flight.state.elapsed);
-      renderer.render(flight.camera, environment, renderHeight, game.actors);
+      renderScene(flight.camera, renderHeight);
       if (now - hudTimestamp > 83 || flight.state.ended) {
         hudTimestamp = now;
         updateHUD();
       }
       if (flight.state.ended) setPhase("ended");
     } else if (needsRedraw) {
-      renderer.render(phase === "ready" ? preview : flight.camera, environment, phase === "ready" ? 900 : renderHeight, game.actors);
+      renderScene(phase === "ready" ? preview : flight.camera, phase === "ready" ? 900 : renderHeight);
     }
     needsRedraw = false;
   } catch (error) {
