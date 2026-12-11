@@ -1983,6 +1983,7 @@ function createFlight(island, lookElement) {
   const liftButton = { held: false, seconds: 0, began: NaN };
   const hull = .42;
   const reboundDuration = .72;
+  const landingBand = 2.5;
 
   let inputEnabled = !inputWindow;
   let resumeThrottle = 0;
@@ -2005,6 +2006,10 @@ function createFlight(island, lookElement) {
   let autopilot = null;
   let liftSuppressed = false;
   let rebound = null;
+  let landingLocked = false;
+  let settlingHeight = false;
+  let levelingPitch = false;
+  let inheritedDescent = false;
 
   const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
   const isHeld = code => keys.has(code) || pointerKeys.has(code);
@@ -2191,13 +2196,31 @@ function createFlight(island, lookElement) {
     return island.solidAt?.(x, y, z, hull) ?? island.blocked?.(x, y, z, hull) ?? false;
   }
 
+  function clearLanding(surface, vehicle) {
+    const { x, y, z } = camera;
+    if (vehicle === "car") {
+      const run = 1.2;
+      const along = Math.max(Math.abs(surfaceAt(x + run, z) - surface), Math.abs(surfaceAt(x - run, z) - surface));
+      const across = Math.max(Math.abs(surfaceAt(x, z + run) - surface), Math.abs(surfaceAt(x, z - run) - surface));
+      if (Math.hypot(along, across) > .88 * run) return false;
+    }
+    const low = Math.min(ceiling, surface + clearance);
+    const samples = Math.max(1, Math.ceil((y - low) / .35));
+    for (let i = 1; i <= samples; i++) {
+      if (solidAt(x, approach(y, low, i / samples), z)) return false;
+    }
+    return true;
+  }
+
   function sweep(x, y, z, surface, ride, dt, landing) {
     const fromX = camera.x, fromY = camera.y, fromZ = camera.z;
     const dx = x - fromX, dy = y - fromY, dz = z - fromZ;
     const clearAbove = Math.min(fromY, y) - clearance > (island.collisionCeiling ?? Infinity);
-    const samples = clearAbove ? 1 : Math.max(1, Math.ceil(Math.hypot(dx, dy, dz) / .35));
+    const rideRate = settlingHeight ? 5.4 : 13;
+    const rideDistance = ride === null ? 0 : Math.abs(surface + clearance + ride - fromY) * (1 - Math.exp(-rideRate * dt));
+    const samples = clearAbove ? 1 : Math.max(1, Math.ceil(Math.hypot(dx, Math.max(Math.abs(dy), rideDistance), dz) / .35));
     const horizontal = Math.hypot(dx, dz) / samples;
-    const rideEase = 1 - Math.exp(-13 * dt / samples);
+    const rideEase = 1 - Math.exp(-rideRate * dt / samples);
     for (let i = 1; i <= samples; i++) {
       const fraction = i / samples;
       const nx = fromX + dx * fraction;
@@ -2208,7 +2231,7 @@ function createFlight(island, lookElement) {
       const rise = nextSurface - surface;
       if (ride !== null) {
         if (horizontal > .001 && Math.abs(rise) > .26 + horizontal * .82) return null;
-        ny = approach(camera.y, floor + ride, rideEase);
+        ny = approach(camera.y + rise, floor + ride, rideEase);
       } else if (ny < floor && horizontal > .001 && (!landing || rise > .12 + horizontal * .8)) {
         return null;
       }
@@ -2267,10 +2290,20 @@ function createFlight(island, lookElement) {
     rebound = { yaw, speed, lift, remaining: reboundDuration };
     autopilot = null;
     resumeThrottle = 0;
+    levelingPitch = false;
     if (state.verticalLift) liftSuppressed = true;
     state.verticalLift = false;
     state.collisions += 1;
     changeThrottle(1);
+  }
+
+  function reboundFrom(x, y, z) {
+    if (!inputEnabled || state.ended || rebound || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return false;
+    const dx = x - camera.x, dy = y - camera.y, dz = z - camera.z;
+    const distance = Math.hypot(dx, dz);
+    const scale = distance > .004 ? Math.max(22, state.horizontalSpeed) / distance : 1;
+    startRebound(dx * scale, dy * scale, dz * scale, 1);
+    return true;
   }
 
   function edgeSpeed(position, velocity) {
@@ -2311,10 +2344,7 @@ function createFlight(island, lookElement) {
         : mouseYaw + (turnRight - turnLeft + stickTurn * step) * 1.42;
     camera.yaw = wrapAngle(camera.yaw + turn);
     const absolutePitch = camera.pitch - appliedPitch;
-    const pitchInput = pilot && pilot.lookPitch !== null
-      ? clamp(pilot.lookPitch - absolutePitch, -.60 * step, .60 * step)
-      : mousePitch + (pilot || lift || recovering ? 0 : vertical) * 1.15 * step;
-    const pitch = clamp(absolutePitch + pitchInput, -pitchLimit, pitchLimit);
+    const look = mousePitch;
     mouseYaw = 0;
     mousePitch = 0;
     leftTaps = 0;
@@ -2328,6 +2358,8 @@ function createFlight(island, lookElement) {
     const targetY = recovering ? recovering.lift
       : lift ? 20 : pilot ? clamp((pilot.targetY - y) * .88, -14, 18) : vertical * 20;
     const requestedLift = targetY > .15 || (targetY >= -.05 && velocityY > .8);
+    const descending = targetY < -.08 || (targetY <= .15 && velocityY < -.08);
+    const canLand = !pilot && !recovering && !requestedLift && (!landingLocked || descending);
     const car = state.vehicle === "car";
     const boat = state.vehicle === "boat";
     const onSurface = car || boat;
@@ -2353,9 +2385,10 @@ function createFlight(island, lookElement) {
     const stride = .42 * travel;
     const ride = !riding ? null : boat ? .18 + .17 * Math.sin(wave) :
       .10 + .15 * clamp(state.horizontalSpeed / 30, 0, 1) * Math.sin(stride);
-    const landing = targetY < -.08 || (targetY <= .15 && velocityY < -.08);
+    const landing = descending || (canLand && clearanceFromSurface <= landingBand);
     let nextSurface = sweep(nextX, nextY, nextZ, fromSurface, ride, step, landing);
-    if (nextSurface === null) {
+    const struck = nextSurface === null;
+    if (struck) {
       nextSurface = surfaceAt(camera.x, camera.z);
       startRebound(nextX - x, nextY - y, nextZ - z, step);
     } else if (Math.abs(camera.y - nextY) > 1e-5) {
@@ -2368,10 +2401,21 @@ function createFlight(island, lookElement) {
 
     const gap = camera.y - nextSurface - clearance;
     if (state.vehicle === "flight") {
-      if (gap <= .13 && !requestedLift && velocityY <= .1) state.vehicle = surfaceVehicle(camera.x, camera.z);
+      if (gap > landingBand + 1.5) landingLocked = false;
+      if (!struck && canLand && gap <= landingBand) {
+        const vehicle = surfaceVehicle(camera.x, camera.z);
+        if (clearLanding(nextSurface, vehicle)) {
+          state.vehicle = vehicle;
+          settlingHeight = gap > .36;
+          levelingPitch = true;
+          inheritedDescent = downward.held || vertical < 0;
+          landingLocked = false;
+        }
+      }
     } else if (!riding && gap > 1.18) {
       state.vehicle = "flight";
       mediumSeconds = 0;
+      landingLocked = true;
     } else if (riding) {
       const medium = surfaceVehicle(camera.x, camera.z);
       mediumSeconds = medium === state.vehicle ? 0 : mediumSeconds + step;
@@ -2380,6 +2424,16 @@ function createFlight(island, lookElement) {
         mediumSeconds = 0;
       }
     }
+    if (gap <= .36 || requestedLift || state.vehicle === "flight") settlingHeight = false;
+
+    if (!downward.held && stickVertical >= 0) inheritedDescent = false;
+    if (look || requestedLift || pilot || recovering || struck || (vertical < 0 && !inheritedDescent)) levelingPitch = false;
+    const pitchInput = pilot && pilot.lookPitch !== null
+      ? clamp(pilot.lookPitch - absolutePitch, -.60 * step, .60 * step)
+      : look + (pilot || lift || recovering || inheritedDescent ? 0 : vertical) * 1.15 * step;
+    const pitch = clamp(levelingPitch ? absolutePitch * Math.exp(-6.2 * step) : absolutePitch + pitchInput,
+      -pitchLimit, pitchLimit);
+    if (levelingPitch && Math.abs(pitch) < .009) levelingPitch = false;
 
     const horizontalDistance = Math.hypot(camera.x - x, camera.z - z);
     travel += horizontalDistance;
@@ -2413,7 +2467,7 @@ function createFlight(island, lookElement) {
   }
 
   return { camera, keys, update, clearInput, setInputEnabled, adjustThrottle, setControl, setStick, lookByPixels,
-    applyDamage, restoreCharge, setAutopilotCommand, state, dispose };
+    applyDamage, restoreCharge, setAutopilotCommand, reboundFrom, state, dispose };
 }
 
 return createFlight;
@@ -4869,6 +4923,7 @@ function createGameplay(island, flight) {
       if (state.impact <= 0 && flight.state.elapsed - chargedAt > 3 &&
           Math.hypot(camera.x - probe.x, camera.y - probe.y, camera.z - probe.z) < probe.size + 1.35) {
         probe.cooldown = 75;
+        flight.reboundFrom(probe.x, probe.y, probe.z);
         flight.applyDamage(0.08);
         state.impact = 0.9;
         effect("blast", probe.x, probe.y, probe.z, 8, 0.8);
