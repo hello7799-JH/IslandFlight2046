@@ -334,6 +334,42 @@ kbd { font:600 12px Menlo,monospace; background:rgba(242,250,246,.09); border:1p
   #impact-halo { display:none }
 }
 
+#scope {
+  position:absolute; inset:0; display:grid; place-items:center;
+  pointer-events:none; overflow:hidden; opacity:var(--scope-progress,0);
+}
+.scope-lens {
+  position:relative; width:min(68vmin,520px); aspect-ratio:1; border-radius:50%;
+  border:2px solid #d5e5e2ac;
+  box-shadow:0 0 0 5px #0f272b91,0 0 0 100vmax #06191ce8,
+    inset 0 0 25px #081d24b0;
+  color:#f8d6a8;
+}
+.scope-lens::before {
+  content:""; position:absolute; inset:5%; border:1px solid #c9ded252;
+  border-radius:50%;
+}
+.scope-cross {
+  position:absolute; inset:26%; display:grid; place-items:center;
+  filter:drop-shadow(0 1px 1px #102226);
+  background:
+    linear-gradient(#d2e6dacc,#d2e6dacc) left center / 39% 1px no-repeat,
+    linear-gradient(#d2e6dacc,#d2e6dacc) right center / 39% 1px no-repeat,
+    linear-gradient(#d2e6dacc,#d2e6dacc) center top / 1px 37% no-repeat,
+    linear-gradient(#d2e6dacc,#d2e6dacc) center bottom / 1px 37% no-repeat;
+}
+.scope-cross i {
+  width:clamp(13px,2.7vmin,22px); aspect-ratio:1; border:1px solid currentColor;
+  border-radius:3px; transform:rotate(45deg);
+}
+.scope-readout {
+  position:absolute; inset:auto 0 13%; text-align:center; white-space:nowrap;
+  font:650 clamp(10px,1.8vmin,13px)/1.2 "Avenir Next","PingFang SC",sans-serif;
+  color:#f8f3e8; text-shadow:0 1px 3px #06191c,0 0 6px #06191c;
+}
+.scope-readout b { margin-left:.55em; color:#f8d6a8; font-family:Menlo,monospace }
+#hud[data-scoped] .reticle { visibility:hidden }
+
 </style>
 </head>
 <body>
@@ -353,7 +389,7 @@ kbd { font:600 12px Menlo,monospace; background:rgba(242,250,246,.09); border:1p
         <div><dt>点按换挡 / 按住升降与俯仰</dt><dd><kbd>W</kbd><kbd>S</kbd><kbd>↑</kbd><kbd>↓</kbd></dd></div>
         <div><dt>水平转向</dt><dd><kbd>A</kbd><kbd>D</kbd><kbd>←</kbd><kbd>→</kbd></dd></div>
         <div><dt>弧形抛弹 / 冲锋枪</dt><dd><kbd>Q</kbd><kbd>E</kbd></dd></div>
-        <div><dt>自动巡航与返航补能</dt><dd><kbd>R</kbd></dd></div>
+        <div><dt>自动巡航、狙击与返航补能</dt><dd><kbd>R</kbd></dd></div>
         <div><dt>点按悬停 / 长按垂直上升</dt><dd><kbd>Space</kbd></dd></div>
         <div><dt>触摸飞行</dt><dd>滑动右下圆盘</dd></div>
         <div><dt>触摸视角</dt><dd>拖拽主画面</dd></div>
@@ -361,6 +397,12 @@ kbd { font:600 12px Menlo,monospace; background:rgba(242,250,246,.09); border:1p
     </aside>
   </section>
   <section id="hud" aria-label="飞行仪表" hidden>
+    <div id="scope" aria-hidden="true" hidden>
+      <div class="scope-lens">
+        <div class="scope-cross"><i></i></div>
+        <div class="scope-readout">自动瞄准 <b id="scope-range"></b></div>
+      </div>
+    </div>
     <div class="hud-top">
       <div id="flight-profile">
         <span class="sign"><b>2046</b> 海岛飞行</span>
@@ -2482,7 +2524,7 @@ function createRenderer(canvas) {
 
   const near = 1.15;
   const far = 13500;
-  const fieldOfView = Math.tan(57 * Math.PI / 360);
+  const baseViewSlope = Math.tan(57 * Math.PI / 360);
   const shadowSize = 1536;
   const light = normalize([-0.59, 0.43, -0.684]);
   const maxTexture = gl.getParameter(gl.MAX_TEXTURE_SIZE);
@@ -2655,6 +2697,7 @@ flat in float vKind;
 out vec4 outColor;
 uniform float uFade;
 uniform float uDetail;
+uniform float uZoomScale;
 uniform vec3 uCascade;
 uniform vec4 uFallMouth;
 uniform float uFallExitWidth;
@@ -2786,7 +2829,8 @@ void main(){
     base=mix(base,rockHue,cliff*blend*.46);
   }
 
-  float detail=(1.0-smoothstep(44.0,380.0,distance))*uDetail;
+  float detailDistance=distance*mix(1.0,uZoomScale,.67);
+  float detail=(1.0-smoothstep(44.0,380.0,detailDistance))*uDetail;
   if(detail>.012){
     // Project the sampled grain and the corresponding height gradient into world space.
     vec3 tangent=vec3(1.0,.66,.0);
@@ -2854,7 +2898,7 @@ void main(){
       roughness=mix(.86,.40,damp*detail);
     }
     base*=mix(vec3(1.0),vec3(.68,.77,.82),damp*detail*.67);
-    float microDetail=1.0-smoothstep(18.0,56.0,distance);
+    float microDetail=1.0-smoothstep(18.0,56.0,detailDistance);
     if(microDetail>.015){
       float turf=land ? vegetation*(1.0-slope) : 0.0;
       bool bark=kind>3.5 && kind<4.5;
@@ -3267,6 +3311,7 @@ uniform vec4 uWeather;
 uniform vec4 uClimate;
 uniform vec3 uCamera;
 uniform vec3 uSeason;
+uniform float uZoomScale;
 ${noise}
 float flakes(vec2 uv, vec2 scale, float speed, float depth){
   vec2 p=uv*scale;
@@ -3284,11 +3329,12 @@ void main(){
   vec4 clouds=texture(uClouds,vUv);
   vec3 color=clouds.rgb+base*(1.0-clouds.a);
   color+=texture(uGlow,vUv).rgb*(.19+.13*uClimate.w);
+  vec2 particleUv=(vUv-.5)*uZoomScale+.5;
   if(uWeather.z>.025 && uCamera.y<548.0){
     float wind=uClimate.y;
     float slant=26.0+wind*94.0;
-    vec2 local=vec2(vUv.x*194.0+vUv.y*slant+sin(uWeather.x*.79)*wind*.34,
-                    vUv.y*22.0+uWeather.x*24.0);
+    vec2 local=vec2(particleUv.x*194.0+particleUv.y*slant+sin(uWeather.x*.79)*wind*.34,
+                    particleUv.y*22.0+uWeather.x*24.0);
     vec2 cell=floor(local);
     vec2 drop=fract(local);
     float streak=step(mix(.999,.959,uWeather.z),hash2(cell));
@@ -3298,8 +3344,8 @@ void main(){
     color=mix(color,vec3(.51,.64,.76),streak*uWeather.z*belowClouds*.52);
   }
   if(uSeason.x>2.5 && uSeason.y>.025 && uCamera.y<592.0){
-    float nearFlakes=flakes(vUv,vec2(34.0,20.0),2.08,1.18);
-    float farFlakes=flakes(vUv+vec2(3.1,.08),vec2(71.0,46.0),2.71,.65);
+    float nearFlakes=flakes(particleUv,vec2(34.0,20.0),2.08,1.18);
+    float farFlakes=flakes(particleUv+vec2(3.1,.08),vec2(71.0,46.0),2.71,.65);
     float carry=(1.0-smoothstep(451.0,592.0,uCamera.y))*smoothstep(.025,.36,uSeason.y);
     color=mix(color,vec3(.79,.86,.92),(nearFlakes*.76+farFlakes*.36)*carry);
   }
@@ -3419,6 +3465,7 @@ void main(){
     b=uUp*direction.x-uRight*direction.y;
     if(kind<.5){
       scale=vec2(max(.65,speed*.035),max(size*.88,distance*uPixelSize*1.76));
+      if(aPhase.w>.5) scale.x=min(scale.x,distance*.035);
       center-=t*scale.x*.46;
     }else{
       scale*=vec2(1.28,1.03)*mix(.84,1.11,life);
@@ -3806,7 +3853,7 @@ void main(){}
       const yaw=(actor.yaw || 0)+(actor.kind==='bomb'?(actor.age || 0)*3.6:0);
       data.set([Math.cos(yaw),Math.sin(yaw),actor.age || 0,actor.pitch || 0],offset+4);
     }else{
-      data.set([fx,progress,actor.age || 0,0,actor.vx || 0,actor.vy || 0,actor.vz || 0,0],offset+4);
+      data.set([fx,progress,actor.age || 0,actor.scripted?1:0,actor.vx || 0,actor.vy || 0,actor.vz || 0,0],offset+4);
     }
     group.count++;
   }
@@ -3817,7 +3864,7 @@ void main(){}
     gl.bufferData(gl.ARRAY_BUFFER,group.data.subarray(0,group.count*group.fields*4),gl.STREAM_DRAW);
   }
 
-  function renderActors(actors,camera,view,matrix,weather,climate,season,storm) {
+  function renderActors(actors,camera,view,matrix,weather,climate,season,storm,frustum) {
     const {solid,effects}=actorResources;
     for(const group of solid)group.count=0;
     effects.count=0;
@@ -3866,7 +3913,7 @@ void main(){}
       gl.uniform3f(uniforms.uCamera,camera.x,camera.y,camera.z);
       gl.uniform3fv(uniforms.uRight,view.right);
       gl.uniform3fv(uniforms.uUp,view.up);
-      gl.uniform1f(uniforms.uPixelSize,2*fieldOfView/height);
+      gl.uniform1f(uniforms.uPixelSize,2*frustum.vertical/height);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
@@ -4084,14 +4131,14 @@ void main(){}
     gl.uniform2fv(uniforms.uStorm, storm);
   }
 
-  function viewUniforms(uniforms, basis, aspect) {
+  function viewUniforms(uniforms, basis, frustum) {
     gl.uniform3fv(uniforms.uForward, basis.forward);
     gl.uniform3fv(uniforms.uRight, basis.right);
     gl.uniform3fv(uniforms.uUp, basis.up);
-    gl.uniform2f(uniforms.uViewScale, fieldOfView * aspect, fieldOfView);
+    gl.uniform2f(uniforms.uViewScale, frustum.horizontal, frustum.vertical);
   }
 
-  function selectTiles(camera, basis, aspect, elapsed) {
+  function selectTiles(camera, basis, frustum, elapsed) {
     let aheadX = camera.x;
     let aheadZ = camera.z;
     if (previousPosition && elapsed >= .003) {
@@ -4107,7 +4154,7 @@ void main(){}
     const current = [];
     let prepare = null;
     let nearest = Infinity;
-    const horizontalSlope = fieldOfView * aspect;
+    const { horizontal, vertical: viewVertical, zoom } = frustum;
     for (const tile of tiles) {
       const dx = tile.x - camera.x;
       const dz = tile.z - camera.z;
@@ -4116,13 +4163,21 @@ void main(){}
       const depth = dx * basis.forward[0] + vertical * basis.forward[1] + dz * basis.forward[2];
       const lateral = dx * basis.right[0] + vertical * basis.right[1] + dz * basis.right[2];
       const opposite = dx * basis.up[0] + vertical * basis.up[1] + dz * basis.up[2];
+      const halfWidth = Math.max(0, depth) * horizontal;
+      const halfHeight = Math.max(0, depth) * viewVertical;
       const visible = depth > -radius && depth < far + radius
-        && Math.abs(lateral) <= Math.max(0, depth) * horizontalSlope + radius * 1.5
-        && Math.abs(opposite) <= Math.max(0, depth) * fieldOfView + radius * 1.35;
+        && Math.abs(lateral) <= halfWidth + radius * 1.5
+        && Math.abs(opposite) <= halfHeight + radius * 1.35;
       const distance = Math.hypot(dx, vertical, dz);
       const anticipated = Math.hypot(tile.x - aheadX, vertical, tile.z - aheadZ);
-      const threshold = tile.size * height / (2 * fieldOfView * 370);
-      const detailDistance = Math.min(530, Math.max(240, threshold));
+      const threshold = tile.size * height / (2 * baseViewSlope * 370);
+      const usualDistance = Math.min(530, Math.max(240, threshold));
+      const scopeMargin = tile.size * .42;
+      const scopeFocus = zoom > 1 && visible && depth > 0
+        && Math.abs(lateral) <= halfWidth * .84 + scopeMargin
+        && Math.abs(opposite) <= halfHeight * .84 + scopeMargin;
+      // Keep the ordinary near-camera cache warm and extend detail only around visible targets.
+      const detailDistance = scopeFocus ? Math.min(1220, usualDistance * zoom) : usualDistance;
       const lodRange = Math.max(tile.size * .34, 72);
       const wanted = Math.min(distance, anticipated) < detailDistance + lodRange + 116;
       if (wanted) {
@@ -4140,7 +4195,9 @@ void main(){}
       }
       const level = tile.fine ? 1 - Math.min(1, Math.max(0, (distance - detailDistance + lodRange) / lodRange)) : 0;
       const fadeRate = elapsed * 3.3;
+      const fineShadowBefore = tile.fade > .65;
       tile.fade += Math.max(-fadeRate, Math.min(fadeRate, level - tile.fade));
+      if (fineShadowBefore !== (tile.fade > .65)) shadowDirty = true;
       if (visible) current.push(tile);
     }
     if (prepare && frame % 2 === 0) {
@@ -4192,18 +4249,20 @@ void main(){}
     return true;
   }
 
-  function render(camera, environment, renderHeight, actors = []) {
+  function render(camera, environment, renderHeight, actors = [], zoom = 1) {
     if (!world) return;
     const now = performance.now();
     const elapsed = Math.max(.001, Math.min(.07, (now - frameTime) / 1000));
     frameTime = now;
     frame++;
     resize(Math.max(1, renderHeight));
-    const aspect = width / height;
+    const safeZoom = Number.isFinite(zoom) ? Math.min(8, Math.max(1, zoom)) : 1;
+    const vertical = baseViewSlope / safeZoom;
+    const frustum = { horizontal: vertical * width / height, vertical, zoom: safeZoom };
     const view = cameraBasis(camera.yaw, camera.pitch, camera.roll ?? 0);
     const viewMatrix = makeView([camera.x, camera.y, camera.z], view);
     const projection = new Float32Array([
-      1 / (fieldOfView * aspect), 0, 0, 0, 0, 1 / fieldOfView, 0, 0,
+      1 / frustum.horizontal, 0, 0, 0, 0, 1 / frustum.vertical, 0, 0,
       0, 0, -(far + near) / (far - near), -1, 0, 0, -2 * far * near / (far - near), 0,
     ]);
     const matrix = multiply(projection, viewMatrix);
@@ -4213,7 +4272,7 @@ void main(){}
     const snowfall = seasonIndex === 3 ? environment.snow ?? 0 : 0;
     const season = [seasonIndex, snowfall, environment.snowline ?? (seasonIndex === 3 ? 230 : 530)];
     const storm = [environment.stormCloud ?? 0, environment.lightningX ?? 0];
-    const visible = selectTiles(camera, view, aspect, elapsed);
+    const visible = selectTiles(camera, view, frustum, elapsed);
     const activeLights = nearestLights(actors, camera);
     const castShadows = environment.sun > .13 && updateShadow(camera);
 
@@ -4224,7 +4283,7 @@ void main(){}
     gl.bindVertexArray(fullVao);
     gl.useProgram(skyProgram.result);
     statusUniforms(skyProgram.uniforms, camera, weather, climate, season, storm);
-    viewUniforms(skyProgram.uniforms, view, aspect);
+    viewUniforms(skyProgram.uniforms, view, frustum);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     gl.enable(gl.DEPTH_TEST);
@@ -4238,6 +4297,7 @@ void main(){}
     bindTexture(0, shadow.depth, terrainUniforms.uShadow);
     bindTexture(1, surfaceAtlas, terrainUniforms.uSurfaceGrain);
     gl.uniform1f(terrainUniforms.uDetail, 1);
+    gl.uniform1f(terrainUniforms.uZoomScale, 1 / safeZoom);
     for (const tile of visible) {
       if (tile.fade < .999) {
         gl.uniform1f(terrainUniforms.uFade, tile.fade <= .001 ? 1 : -(1 - tile.fade));
@@ -4263,14 +4323,14 @@ void main(){}
     bindTexture(1, surfaceAtlas, seaProgram.uniforms.uSurfaceGrain);
     gl.bindVertexArray(seaVao);
     gl.drawElements(gl.TRIANGLES, seaIndices.length, gl.UNSIGNED_SHORT, 0);
-    if (actors.length) renderActors(actors, camera, view, matrix, weather, climate, season, storm);
+    if (actors.length) renderActors(actors, camera, view, matrix, weather, climate, season, storm, frustum);
 
     bindTarget(clouds);
     gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(fullVao);
     gl.useProgram(cloudProgram.result);
     statusUniforms(cloudProgram.uniforms, camera, weather, climate, season, storm);
-    viewUniforms(cloudProgram.uniforms, view, aspect);
+    viewUniforms(cloudProgram.uniforms, view, frustum);
     gl.uniform2f(cloudProgram.uniforms.uClip, near, far);
     gl.uniform3f(cloudProgram.uniforms.uCascade,cascade.x,cascade.y,cascade.z);
     gl.uniform1f(cloudProgram.uniforms.uWindDrift, environment.windDrift ?? environment.time * 2.0);
@@ -4292,6 +4352,7 @@ void main(){}
     gl.uniform4fv(compositeProgram.uniforms.uWeather, weather);
     gl.uniform4fv(compositeProgram.uniforms.uClimate, climate);
     gl.uniform3fv(compositeProgram.uniforms.uSeason, season);
+    gl.uniform1f(compositeProgram.uniforms.uZoomScale, 1 / safeZoom);
     gl.uniform3f(compositeProgram.uniforms.uCamera, camera.x, camera.y, camera.z);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
@@ -4700,7 +4761,7 @@ function createGameplay(island, flight) {
   const { camera } = flight;
   const state = { bombs: 10, rounds: 300, autoMode: "off", status: "", impact: 0 };
   const probes = (island.probeSites ?? []).map((site, index) => ({
-    ...site, home: site, kind: "probe", size: site.air ? 3.3 : 2.7,
+    ...site, id: index, home: site, kind: "probe", size: site.air ? 3.3 : 2.7,
     ttl: 1, age: 0, yaw: index * 2.4, cooldown: 0
   }));
   const shots = [];
@@ -4710,6 +4771,12 @@ function createGameplay(island, flight) {
   const launch = island.start;
   const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
   const surface = (x, z) => island.surfaceAt?.(x, z) ?? Math.max(0, island.heightAt(x, z));
+  const solid = (x, y, z, radius) => island.solidAt?.(x, y, z, radius)
+    ?? (island.hitScenery?.(x, y, z) || island.blocked?.(x, y, z));
+  const atWater = (x, z) => island.waterAt ? Number.isFinite(island.waterAt(x, z)) : island.heightAt(x, z) < 0;
+  const fixedProbeCount = probes.length;
+  const scopeLength = .98;
+  const scopeFireAt = .62;
   let queuedBombs = 0;
   let queueRound = false;
   let roundTimer = 0;
@@ -4719,6 +4786,22 @@ function createGameplay(island, flight) {
   let routeNumber = 0;
   let navTime = 0;
   let chargedAt = -Infinity;
+  let autoShots = 0;
+  let spawnNumber = 0;
+  let nextSpawn = spawnInterval(1);
+  let aim = null;
+  let aimWait = 0;
+
+  function seeded(index, salt) {
+    let bits = (island.seed ?? 0) ^ Math.imul(index + 1, 0x9e3779b1) ^ salt;
+    bits = Math.imul(bits ^ (bits >>> 16), 0x21f0aaad);
+    bits = Math.imul(bits ^ (bits >>> 15), 0x735a2d97);
+    return ((bits ^ (bits >>> 15)) >>> 0) / 4294967296;
+  }
+
+  function spawnInterval(index) {
+    return 11 + 8 * seeded(index, 0x3bc07a59);
+  }
 
   function notify(message, duration = 2.4) {
     state.status = message;
@@ -4758,6 +4841,7 @@ function createGameplay(island, flight) {
     if (state.autoMode === "off") return;
     state.autoMode = "off";
     flight.setAutopilotCommand(null);
+    cancelScope();
     notify(message);
   }
 
@@ -4824,11 +4908,15 @@ function createGameplay(island, flight) {
   }
 
   function pressBomb() {
+    cancelScope();
     if (queuedBombs < state.bombs) queuedBombs += 1;
   }
 
   function holdGun(source, pressed) {
-    if (pressed && !held.has(source)) queueRound = true;
+    if (pressed && !held.has(source)) {
+      queueRound = true;
+      cancelScope();
+    }
     if (pressed) held.add(source);
     else held.delete(source);
   }
@@ -4837,6 +4925,7 @@ function createGameplay(island, flight) {
     held.clear();
     queuedBombs = 0;
     queueRound = false;
+    cancelScope();
   }
 
   function fire(kind) {
@@ -4879,10 +4968,157 @@ function createGameplay(island, flight) {
     effects.push({ kind, x, y, z, size, age: 0, ttl, vx: direction[0], vy: direction[1], vz: direction[2] });
   }
 
-  function destroy(probe, x, y, z) {
+  function destroy(probe, x, y, z, announce = true) {
     probe.cooldown = 75;
     effect("blast", x, y, z, probe.size * 2.7, 1.1);
-    notify("探测器已摧毁", 1.7);
+    if (announce) notify("探测器已摧毁", 1.7);
+  }
+
+  function clearSight(target) {
+    const dx = target.x - camera.x, dy = target.y - camera.y, dz = target.z - camera.z;
+    const distance = Math.hypot(dx, dy, dz);
+    const samples = Math.max(1, Math.ceil(distance / .88));
+    const padding = .14 + distance / samples * .5;
+    for (let i = 1; i <= samples; i++) {
+      const fraction = i / samples;
+      const x = camera.x + dx * fraction, y = camera.y + dy * fraction, z = camera.z + dz * fraction;
+      if (y <= surface(x, z) + .13 || solid(x, y, z, padding)) return false;
+    }
+    return true;
+  }
+
+  function spawnAmbient(ambientId) {
+    const radius = (island.flightRadius ?? 3600) - 30;
+    const ceiling = (island.ceiling ?? 1100) - 4;
+    const medium = flight.state.vehicle === "car" ? "land" : flight.state.vehicle === "boat" ? "water" : "air";
+    for (let attempt = 0; attempt < 18; attempt++) {
+      const index = ambientId * 19 + attempt;
+      const air = medium === "air" || attempt >= 14;
+      const heading = camera.yaw + (attempt < 10
+        ? (seeded(index, 0x19c4ae13) - .5) * 1.12
+        : (attempt - 10) * Math.PI / 4);
+      const near = 55 + Math.min(36, flight.state.horizontalSpeed * .7);
+      const distance = near + (125 - near) * seeded(index, 0xab0ac51d);
+      const x = camera.x + Math.sin(heading) * distance;
+      const z = camera.z - Math.cos(heading) * distance;
+      if (Math.abs(x) > radius || Math.abs(z) > radius) continue;
+      const wet = atWater(x, z);
+      if (!air && wet !== (medium === "water")) continue;
+      const floor = surface(x, z);
+      const offset = air ? Math.max(7, camera.y - floor + 24 * (seeded(index, 0x6d274af1) - .5)) : 2.85;
+      const y = Math.min(ceiling, floor + offset);
+      if (y < floor + 2.8 || Math.hypot(distance, camera.y - y) > 140 || solid(x, y, z, air ? 3.55 : 2.9)) continue;
+      if (probes.some(probe => probe.cooldown <= 0 && Math.hypot(probe.x - x, probe.y - y, probe.z - z) < 25)) continue;
+      const home = { x, y, z, air };
+      if (attempt < 14 && !clearSight(home)) continue;
+      probes.push({ ...home, home, id: ambientId, kind: "probe", ambient: true, wet,
+        size: air ? 3.3 : 2.7, ttl: 1, age: 0, yaw: heading, cooldown: 0, expires: flight.state.elapsed + 42 });
+      return;
+    }
+  }
+
+  function maintainAmbient() {
+    const activeTime = flight.state.elapsed;
+    for (let i = probes.length - 1; i >= fixedProbeCount; i--) {
+      const probe = probes[i];
+      if (probe.cooldown > 0 || probe.expires <= activeTime || Math.hypot(probe.x - camera.x, probe.z - camera.z) > 390) {
+        probes.splice(i, 1);
+      }
+    }
+    if (activeTime < nextSpawn) return;
+    spawnNumber += 1;
+    nextSpawn += spawnInterval(spawnNumber + 1);
+    if (probes.length - fixedProbeCount < 4) spawnAmbient(fixedProbeCount + spawnNumber);
+  }
+
+  function visibleDistance(probe, tracking = false) {
+    if (probe.cooldown > 0 || probe.attempted) return Infinity;
+    const dx = probe.x - camera.x, dy = probe.y - camera.y, dz = probe.z - camera.z;
+    const distance = Math.hypot(dx, dy, dz);
+    if (distance < 12 || distance > 145) return Infinity;
+    const sinYaw = Math.sin(camera.yaw), cosYaw = Math.cos(camera.yaw);
+    const sinPitch = Math.sin(camera.pitch), cosPitch = Math.cos(camera.pitch);
+    const ahead = dx * sinYaw - dz * cosYaw;
+    const depth = ahead * cosPitch + dy * sinPitch;
+    // The lens can follow a locked probe past the edge of the original view.
+    if (tracking) return depth > .3 * distance ? distance : Infinity;
+    if (ahead < 12 + flight.state.horizontalSpeed * .84) return Infinity;
+    const side = dx * cosYaw + dz * sinYaw;
+    const vertical = dy * cosPitch - ahead * sinPitch;
+    return depth > 0 && Math.abs(side) < depth * .86 && Math.abs(vertical) < depth * .53 ? distance : Infinity;
+  }
+
+  function cancelScope() {
+    if (!aim) return;
+    aim = null;
+    aimWait = Math.max(aimWait, .4);
+  }
+
+  function scope() {
+    return state.autoMode === "off" ? null : aim?.cue ?? null;
+  }
+
+  function fireScoped(probe, distance) {
+    probe.attempted = true;
+    state.rounds -= 1;
+    roundTimer = .10;
+    const hit = seeded(autoShots++, 0xf035ed37) < .51;
+    const dx = probe.x - camera.x, dy = probe.y - camera.y, dz = probe.z - camera.z;
+    const horizontal = Math.hypot(dx, dz) || 1;
+    const rightX = -dz / horizontal, rightZ = dx / horizontal;
+    const miss = hit ? 0 : (seeded(probe.id, 0x39ba012b) < .5 ? -1 : 1) * (probe.size + 6);
+    const x = camera.x + dx / distance * 1.8 + rightX * .34;
+    const y = camera.y + dy / distance * 1.8 - .24;
+    const z = camera.z + dz / distance * 1.8 + rightZ * .34;
+    const ttl = clamp(distance / 760, .10, .19);
+    shots.push({ kind: "round", scripted: true, scopeTarget: hit ? probe : null, x, y, z,
+      vx: (probe.x + rightX * miss - x) / ttl, vy: (probe.y - y) / ttl,
+      vz: (probe.z + rightZ * miss - z) / ttl, size: .04, age: 0, ttl, yaw: Math.atan2(dx, -dz) });
+    effect("muzzle", x, y, z, .34, .074, [dx / distance, dy / distance, dz / distance]);
+  }
+
+  function advanceScope(dt, manualFiring) {
+    if (state.autoMode === "off" || state.impact > 0 || flight.state.ended || manualFiring || (!state.rounds && !aim?.released)) {
+      cancelScope();
+      return;
+    }
+    if (!aim) {
+      aimWait -= dt;
+      if (aimWait > 0) return;
+      aimWait = .15;
+      const candidates = probes.map(probe => ({ probe, distance: visibleDistance(probe) }))
+        .filter(candidate => Number.isFinite(candidate.distance))
+        .sort((a, b) => a.distance - b.distance);
+      const first = candidates.find(candidate => clearSight(candidate.probe));
+      if (!first) return;
+      const { x, y, z } = first.probe;
+      aim = { probe: first.probe, age: 0, released: false, cue: { x, y, z, progress: 0 } };
+      return;
+    }
+    const { probe, cue } = aim;
+    aim.age += dt;
+    if (aim.age >= scopeLength) {
+      aim = null;
+      aimWait = 2.2;
+      return;
+    }
+    if (!aim.released && (probe.cooldown > 0 || !probes.includes(probe))) {
+      cancelScope();
+      return;
+    }
+    if (!aim.released) {
+      const ease = 1 - Math.exp(-12 * dt);
+      cue.x += (probe.x - cue.x) * ease;
+      cue.y += (probe.y - cue.y) * ease;
+      cue.z += (probe.z - cue.z) * ease;
+    }
+    const fade = clamp(Math.min(aim.age / .32, (scopeLength - aim.age) / .24), 0, 1);
+    cue.progress = fade * fade * (3 - 2 * fade);
+    if (aim.released || aim.age < scopeFireAt) return;
+    const distance = visibleDistance(probe, true);
+    if (Number.isFinite(distance) && clearSight(probe) && roundTimer <= 0) fireScoped(probe, distance);
+    else aim.age = scopeLength - .24;
+    aim.released = true;
   }
 
   function advanceProbes(dt) {
@@ -4890,7 +5126,7 @@ function createGameplay(island, flight) {
       if (probe.cooldown > 0) {
         probe.cooldown -= dt;
         if (probe.cooldown > 0) continue;
-        Object.assign(probe, probe.home);
+        Object.assign(probe, probe.home, { attempted: false });
       }
       probe.age += dt;
       const dx = camera.x - probe.x, dz = camera.z - probe.z;
@@ -4912,12 +5148,20 @@ function createGameplay(island, flight) {
         ? pursuing ? Math.max(floor + 4.8, camera.y) : Math.max(floor + 8, probe.home.y + Math.sin(roam) * 9)
         : floor + 2.85 + Math.sin(probe.age * 2.2) * 0.23;
       const y = probe.air ? probe.y + clamp(targetY - probe.y, -11 * dt, 11 * dt) : targetY;
-      if (!island.blocked?.(x, y, z)) {
+      const safeY = probe.air ? Math.max(floor + 4.6, y) : y;
+      const clearMove = probe.ambient
+        ? (probe.air || probe.wet === atWater(x, z)) && !solid(x, safeY, z, probe.size)
+        : !island.blocked?.(x, y, z);
+      if (clearMove) {
         probe.x = x;
         probe.z = z;
       }
-      probe.y = probe.air ? Math.max(surface(probe.x, probe.z) + 4.6, y)
-        : surface(probe.x, probe.z) + 2.85 + Math.sin(probe.age * 2.2) * 0.23;
+      if (probe.ambient) {
+        if (clearMove) probe.y = safeY;
+      } else {
+        probe.y = probe.air ? Math.max(surface(probe.x, probe.z) + 4.6, y)
+          : surface(probe.x, probe.z) + 2.85 + Math.sin(probe.age * 2.2) * 0.23;
+      }
       const turn = Math.atan2(Math.sin(desiredYaw - probe.yaw), Math.cos(desiredYaw - probe.yaw));
       probe.yaw += clamp(turn, -1.9 * dt, 1.9 * dt);
       if (state.impact <= 0 && flight.state.elapsed - chargedAt > 3 &&
@@ -4937,7 +5181,19 @@ function createGameplay(island, flight) {
       const shot = shots[index];
       shot.age += dt;
       if (shot.age >= shot.ttl) {
+        if (shot.scripted) {
+          const target = shot.scopeTarget;
+          const hit = target && target.cooldown <= 0 && probes.includes(target);
+          if (hit) destroy(target, target.x, target.y, target.z, false);
+          if (messageTime <= 0) notify(hit ? "巡航射击 · 探测器已摧毁" : "巡航射击 · 未命中", 1.6);
+        }
         shots.splice(index, 1);
+        continue;
+      }
+      if (shot.scripted) {
+        shot.x += shot.vx * dt;
+        shot.y += shot.vy * dt;
+        shot.z += shot.vz * dt;
         continue;
       }
       const bomb = shot.kind === "bomb";
@@ -4952,9 +5208,7 @@ function createGameplay(island, flight) {
         const ground = surface(x, z);
         const target = probes.find(probe => probe.cooldown <= 0 &&
           Math.hypot(probe.x - x, probe.y - y, probe.z - z) < probe.size + shot.size);
-        const scenery = island.solidAt
-          ? island.solidAt(x, y, z, shot.size)
-          : island.hitScenery?.(x, y, z) || island.blocked?.(x, y, z);
+        const scenery = solid(x, y, z, shot.size);
         if (target || y <= ground || scenery) {
           hit = true;
           if (target) destroy(target, x, y, z);
@@ -4985,6 +5239,7 @@ function createGameplay(island, flight) {
     if (state.impact > 0) state.impact = Math.max(0, state.impact - dt);
     if (messageTime > 0 && (messageTime -= dt) <= 0) state.status = "";
     roundTimer -= dt;
+    const manualFiring = queuedBombs > 0 || queueRound || held.size > 0;
     while (queuedBombs > 0) {
       fire("bomb");
       queuedBombs -= 1;
@@ -5001,7 +5256,9 @@ function createGameplay(island, flight) {
       if (effects[i].age >= effects[i].ttl) effects.splice(i, 1);
     }
     advanceShots(dt);
+    maintainAmbient();
     advanceProbes(dt);
+    advanceScope(dt, manualFiring);
 
     actors.length = 0;
     for (const probe of probes) if (probe.cooldown <= 0) actors.push(probe);
@@ -5013,7 +5270,7 @@ function createGameplay(island, flight) {
     return state.autoMode === "return" ? [launch] : route.slice(waypoint);
   }
 
-  return { state, actors, update, navigate, navigation, toggleAuto, stopAuto, pressBomb, holdGun, clearInput };
+  return { state, actors, update, navigate, navigation, toggleAuto, stopAuto, pressBomb, holdGun, clearInput, scope };
 }
 
 return createGameplay;
@@ -5179,7 +5436,7 @@ const ui = Object.fromEntries([
   "intro", "seed", "loading", "takeoff", "hud", "pause", "dialog-layer", "dialog-title",
   "dialog-copy", "resume", "restart", "heading", "altitude", "speed", "charge",
   "charge-fill", "charge-time", "mode", "condition", "weather-countdown",
-  "stick-pad", "pad-hover", "gauge", "minimap", "vehicle", "mission-note", "impact-halo",
+  "stick-pad", "pad-hover", "gauge", "minimap", "vehicle", "mission-note", "impact-halo", "scope", "scope-range",
   "auto-flight", "auto-label", "bomb-fire", "gun-fire", "bomb-ammo", "gun-ammo", "season"
 ].map(id => [id, document.getElementById(id)]));
 
@@ -5190,6 +5447,7 @@ const environment = {};
 const stickPad = ui["stick-pad"];
 const stickDeadZone = 8;
 const stickHoldDelay = 200;
+const scopeZoom = 3.15;
 let runningStick;
 
 let island;
@@ -5285,6 +5543,8 @@ function setPhase(next, focus = true) {
   if (flight) flight.setInputEnabled(playing);
   if (!playing) {
     game?.clearInput();
+    ui.scope.hidden = true;
+    delete ui.hud.dataset.scoped;
     resetStick();
     touchLook = null;
     if (document.pointerLockElement === view) document.exitPointerLock();
@@ -5399,7 +5659,33 @@ function tuneResolution(now, delta) {
 }
 
 function renderScene(camera, height) {
-  renderer.render(camera, environment, height, wildlife.read(camera, environment.time, game.actors));
+  const sight = phase === "playing" && game.scope();
+  const tracking = !!sight && sight.progress > 0;
+  if (ui.scope.hidden === tracking) {
+    ui.scope.hidden = !tracking;
+    ui.hud.toggleAttribute("data-scoped", tracking);
+  }
+  let viewCamera = camera;
+  let zoom = 1;
+  if (tracking) {
+    const dx = sight.x - camera.x, dy = sight.y - camera.y, dz = sight.z - camera.z;
+    const flat = Math.hypot(dx, dz);
+    const yawOffset = Math.atan2(dx, -dz) - camera.yaw;
+    const yawDelta = Math.atan2(Math.sin(yawOffset), Math.cos(yawOffset));
+    const pitch = Math.atan2(dy, flat);
+    const progress = sight.progress;
+    viewCamera = {
+      ...camera,
+      yaw:camera.yaw + yawDelta * progress,
+      pitch:camera.pitch + (pitch - camera.pitch) * progress,
+      roll:(camera.roll ?? 0) * (1 - progress)
+    };
+    zoom += (scopeZoom - 1) * progress;
+    ui.scope.style.setProperty("--scope-progress", progress);
+    const readout = Math.round(Math.hypot(flat, dy)) + " m";
+    if (ui["scope-range"].textContent !== readout) ui["scope-range"].textContent = readout;
+  }
+  renderer.render(viewCamera, environment, height, wildlife.read(camera, environment.time, game.actors), zoom);
 }
 
 function frame(now) {
