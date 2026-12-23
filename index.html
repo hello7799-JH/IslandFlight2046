@@ -4777,6 +4777,7 @@ function createGameplay(island, flight) {
   const fixedProbeCount = probes.length;
   const scopeLength = .98;
   const scopeFireAt = .62;
+  const chaseDuration = 3;
   let queuedBombs = 0;
   let queueRound = false;
   let roundTimer = 0;
@@ -5012,7 +5013,7 @@ function createGameplay(island, flight) {
       const home = { x, y, z, air };
       if (attempt < 14 && !clearSight(home)) continue;
       probes.push({ ...home, home, id: ambientId, kind: "probe", ambient: true, wet,
-        size: air ? 3.3 : 2.7, ttl: 1, age: 0, yaw: heading, cooldown: 0, expires: flight.state.elapsed + 42 });
+        size: air ? 3.3 : 2.7, ttl: 1, age: 0, yaw: heading + Math.PI, cooldown: 0, expires: flight.state.elapsed + 42 });
       return;
     }
   }
@@ -5071,7 +5072,7 @@ function createGameplay(island, flight) {
     const y = camera.y + dy / distance * 1.8 - .24;
     const z = camera.z + dz / distance * 1.8 + rightZ * .34;
     const ttl = clamp(distance / 760, .10, .19);
-    shots.push({ kind: "round", scripted: true, scopeTarget: hit ? probe : null, x, y, z,
+    shots.push({ kind: "round", scripted: true, scopeTarget: probe, hit, x, y, z,
       vx: (probe.x + rightX * miss - x) / ttl, vy: (probe.y - y) / ttl,
       vz: (probe.z + rightZ * miss - z) / ttl, size: .04, age: 0, ttl, yaw: Math.atan2(dx, -dz) });
     effect("muzzle", x, y, z, .34, .074, [dx / distance, dy / distance, dz / distance]);
@@ -5131,26 +5132,35 @@ function createGameplay(island, flight) {
       probe.age += dt;
       const dx = camera.x - probe.x, dz = camera.z - probe.z;
       const near = Math.hypot(dx, dz);
-      const pursuing = near < (probe.air ? 205 : 76) &&
-        Math.abs(camera.y - probe.y) < (probe.air ? 108 : 10);
+      const chaseAge = flight.state.elapsed - (probe.missedAt ?? -Infinity);
+      const chasing = chaseAge < chaseDuration;
+      const pursuing = chasing || (near < (probe.air ? 205 : 76) &&
+        Math.abs(camera.y - probe.y) < (probe.air ? 108 : 10));
       const roam = probe.age * 0.27 + probe.home.x;
       const roamRadius = probe.air ? 24 : 7;
       const targetX = pursuing ? camera.x : probe.home.x + Math.sin(roam) * roamRadius;
       const targetZ = pursuing ? camera.z : probe.home.z + Math.cos(roam) * roamRadius;
       const desiredYaw = Math.atan2(targetX - probe.x, probe.z - targetZ);
-      const speed = pursuing ? (probe.air ? 17 : 7) : 4;
+      // A missed probe can catch cruise speed, but the top two flight gears can outrun it.
+      const speed = chasing ? (probe.air ? Math.min(76, 17 + 24 * chaseAge) : 22)
+        : pursuing ? (probe.air ? 17 : 7) : 4;
       const distance = Math.hypot(targetX - probe.x, targetZ - probe.z);
       const move = Math.min(distance, speed * dt);
-      const x = probe.x + Math.sin(desiredYaw) * move;
-      const z = probe.z - Math.cos(desiredYaw) * move;
+      const turn = Math.atan2(Math.sin(desiredYaw - probe.yaw), Math.cos(desiredYaw - probe.yaw));
+      // Start the rush along the current pursuit vector, then limit steering.
+      probe.yaw += chaseAge === 0 ? turn : clamp(turn, -1.9 * dt, 1.9 * dt);
+      const heading = chasing ? probe.yaw : desiredYaw;
+      const x = probe.x + Math.sin(heading) * move;
+      const z = probe.z - Math.cos(heading) * move;
       const floor = surface(x, z);
       const targetY = probe.air
         ? pursuing ? Math.max(floor + 4.8, camera.y) : Math.max(floor + 8, probe.home.y + Math.sin(roam) * 9)
         : floor + 2.85 + Math.sin(probe.age * 2.2) * 0.23;
-      const y = probe.air ? probe.y + clamp(targetY - probe.y, -11 * dt, 11 * dt) : targetY;
+      const lift = (chasing ? 32 : 11) * dt;
+      const y = probe.air ? probe.y + clamp(targetY - probe.y, -lift, lift) : targetY;
       const safeY = probe.air ? Math.max(floor + 4.6, y) : y;
-      const clearMove = probe.ambient
-        ? (probe.air || probe.wet === atWater(x, z)) && !solid(x, safeY, z, probe.size)
+      const clearMove = probe.ambient || chasing
+        ? (!probe.ambient || probe.air || probe.wet === atWater(x, z)) && !solid(x, safeY, z, probe.size)
         : !island.blocked?.(x, y, z);
       if (clearMove) {
         probe.x = x;
@@ -5162,8 +5172,6 @@ function createGameplay(island, flight) {
         probe.y = probe.air ? Math.max(surface(probe.x, probe.z) + 4.6, y)
           : surface(probe.x, probe.z) + 2.85 + Math.sin(probe.age * 2.2) * 0.23;
       }
-      const turn = Math.atan2(Math.sin(desiredYaw - probe.yaw), Math.cos(desiredYaw - probe.yaw));
-      probe.yaw += clamp(turn, -1.9 * dt, 1.9 * dt);
       if (state.impact <= 0 && flight.state.elapsed - chargedAt > 3 &&
           Math.hypot(camera.x - probe.x, camera.y - probe.y, camera.z - probe.z) < probe.size + 1.35) {
         probe.cooldown = 75;
@@ -5183,9 +5191,11 @@ function createGameplay(island, flight) {
       if (shot.age >= shot.ttl) {
         if (shot.scripted) {
           const target = shot.scopeTarget;
-          const hit = target && target.cooldown <= 0 && probes.includes(target);
-          if (hit) destroy(target, target.x, target.y, target.z, false);
-          if (messageTime <= 0) notify(hit ? "巡航射击 · 探测器已摧毁" : "巡航射击 · 未命中", 1.6);
+          if (target.cooldown <= 0 && probes.includes(target)) {
+            if (shot.hit) destroy(target, target.x, target.y, target.z, false);
+            else target.missedAt = flight.state.elapsed;
+            if (messageTime <= 0) notify(shot.hit ? "巡航射击 · 探测器已摧毁" : "未命中 · 探测器正在追击", shot.hit ? 1.6 : chaseDuration);
+          }
         }
         shots.splice(index, 1);
         continue;
