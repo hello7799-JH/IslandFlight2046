@@ -319,9 +319,55 @@ kbd { font:600 12px Menlo,monospace; background:rgba(242,250,246,.09); border:1p
   font-size:12px; white-space:nowrap
 }
 #mission-note:empty { visibility:hidden }
+#hud [data-result="hit"] { --signal:#65f5b1 }
+#hud [data-result="miss"] { --signal:#ff8186 }
+#hud [data-result="impact"] { --signal:#ffb171 }
 #impact-halo {
-  position:absolute; inset:0; opacity:0;
-  box-shadow:inset 0 0 clamp(38px,10vw,150px) #ff7a48ba;
+  position:absolute; inset:0; opacity:0; color:var(--signal);
+  box-shadow:inset 0 0 0 3px currentColor,inset 0 0 clamp(38px,8vw,115px) currentColor;
+}
+#combat-log {
+  position:absolute; top:calc(50% + clamp(36px,10vmin,76px)); left:50%;
+  transform:translateX(-50%); display:flex; flex-direction:column; align-items:center;
+  --row:38px; --gap:6px; pointer-events:none;
+  filter:drop-shadow(0 2px 5px #05191e52)
+}
+#combat-log > div {
+  position:relative; display:flex; align-items:center; gap:8px; padding:0 16px;
+  height:var(--row); white-space:nowrap; color:var(--signal);
+  background:var(--signal); font-weight:700; letter-spacing:.04em;
+  clip-path:polygon(0 7px,7px 0,100% 0,100% calc(100% - 7px),calc(100% - 7px) 100%,0 100%);
+  --shift:calc((var(--row) + var(--gap)) * var(--fold));
+  margin-bottom:calc(var(--gap) - var(--shift));
+  transform:translateY(calc(-1 * var(--shift))) scale(var(--pop));
+}
+#combat-log > div::before {
+  content:""; position:absolute; inset:1px 3px; z-index:-1; clip-path:inherit; background:#0c242a
+}
+#combat-log svg {
+  width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:2;
+  stroke-linecap:round; stroke-linejoin:round
+}
+#combat-log span { color:var(--ink); font-size:14px }
+#combat-log b {
+  font:italic 800 21px/1 "Avenir Next",system-ui,sans-serif; letter-spacing:-.03em;
+  font-variant-numeric:tabular-nums
+}
+#combat-log em {
+  border-left:1px solid #dceff159; padding-left:10px; margin-left:2px;
+  display:flex; align-items:center; gap:6px; color:#ffcf87; font-style:normal
+}
+#combat-log em b { font-size:25px }
+#combat-log [data-result="hit"]:has(+ [data-result="hit"]) { display:none }
+@media (max-width:680px), (max-height:500px) {
+  #combat-log { --row:32px; --gap:4px }
+  #combat-log > div { padding:0 12px; gap:6px }
+  #combat-log span { font-size:13px }
+  #combat-log svg { width:18px; height:18px }
+  #combat-log b,#combat-log em b { font-size:19px }
+}
+@media (max-width:480px) and (max-height:670px) {
+  #combat-log { top:calc(50% + 22px) }
 }
 @media (max-width:680px) {
   #auto-flight { margin-top:34px }
@@ -332,6 +378,7 @@ kbd { font:600 12px Menlo,monospace; background:rgba(242,250,246,.09); border:1p
 }
 @media (prefers-reduced-motion:reduce) {
   #impact-halo { display:none }
+  #combat-log > div { transform:none!important; margin-bottom:var(--gap) }
 }
 
 #scope {
@@ -420,6 +467,7 @@ kbd { font:600 12px Menlo,monospace; background:rgba(242,250,246,.09); border:1p
     </div>
     <div id="impact-halo" aria-hidden="true"></div>
     <p id="mission-note" role="status"></p>
+    <div id="combat-log" role="log" aria-label="战斗反馈" aria-live="polite"></div>
     <div class="reticle" aria-hidden="true"><i></i></div>
     <div class="hud-bottom">
       <div id="gauge" class="flight-instrument" role="group" aria-label="速度、海拔、电量与天气">
@@ -4759,7 +4807,7 @@ return createWeather;
 const createGameplay = (() => {
 function createGameplay(island, flight) {
   const { camera } = flight;
-  const state = { bombs: 10, rounds: 300, autoMode: "off", status: "", impact: 0 };
+  const state = { bombs: 10, rounds: 300, autoMode: "off", status: "", impact: 0, feedback: [] };
   const probes = (island.probeSites ?? []).map((site, index) => ({
     ...site, id: index, home: site, kind: "probe", size: site.air ? 3.3 : 2.7,
     ttl: 1, age: 0, yaw: index * 2.4, cooldown: 0
@@ -4782,6 +4830,8 @@ function createGameplay(island, flight) {
   let queueRound = false;
   let roundTimer = 0;
   let messageTime = 0;
+  let combo = 0;
+  let lastHit = -Infinity;
   let route = [];
   let waypoint = 0;
   let routeNumber = 0;
@@ -4807,6 +4857,14 @@ function createGameplay(island, flight) {
   function notify(message, duration = 2.4) {
     state.status = message;
     messageTime = duration;
+  }
+
+  function report(type) {
+    const time = flight.state.elapsed;
+    // Keep the chain across the normal 11–19 second probe intervals.
+    combo = type === "hit" ? (time - lastHit <= 22 ? combo + 1 : 1) : 0;
+    if (type === "hit") lastHit = time;
+    state.feedback.push({ type, time, until: time + 4, combo });
   }
 
   function newRoute() {
@@ -4969,10 +5027,10 @@ function createGameplay(island, flight) {
     effects.push({ kind, x, y, z, size, age: 0, ttl, vx: direction[0], vy: direction[1], vz: direction[2] });
   }
 
-  function destroy(probe, x, y, z, announce = true) {
+  function destroy(probe, x, y, z) {
     probe.cooldown = 75;
     effect("blast", x, y, z, probe.size * 2.7, 1.1);
-    if (announce) notify("探测器已摧毁", 1.7);
+    report("hit");
   }
 
   function clearSight(target) {
@@ -5179,7 +5237,7 @@ function createGameplay(island, flight) {
         flight.applyDamage(0.08);
         state.impact = 0.9;
         effect("blast", probe.x, probe.y, probe.z, 8, 0.8);
-        notify("探测器撞击 · 背包电量 −8%");
+        report("impact");
       }
     }
   }
@@ -5192,9 +5250,11 @@ function createGameplay(island, flight) {
         if (shot.scripted) {
           const target = shot.scopeTarget;
           if (target.cooldown <= 0 && probes.includes(target)) {
-            if (shot.hit) destroy(target, target.x, target.y, target.z, false);
-            else target.missedAt = flight.state.elapsed;
-            if (messageTime <= 0) notify(shot.hit ? "巡航射击 · 探测器已摧毁" : "未命中 · 探测器正在追击", shot.hit ? 1.6 : chaseDuration);
+            if (shot.hit) destroy(target, target.x, target.y, target.z);
+            else {
+              target.missedAt = flight.state.elapsed;
+              report("miss");
+            }
           }
         }
         shots.splice(index, 1);
@@ -5248,6 +5308,7 @@ function createGameplay(island, flight) {
   function update(dt) {
     if (state.impact > 0) state.impact = Math.max(0, state.impact - dt);
     if (messageTime > 0 && (messageTime -= dt) <= 0) state.status = "";
+    while (state.feedback.length && state.feedback[0].until <= flight.state.elapsed) state.feedback.shift();
     roundTimer -= dt;
     const manualFiring = queuedBombs > 0 || queueRound || held.size > 0;
     while (queuedBombs > 0) {
@@ -5446,7 +5507,7 @@ const ui = Object.fromEntries([
   "intro", "seed", "loading", "takeoff", "hud", "pause", "dialog-layer", "dialog-title",
   "dialog-copy", "resume", "restart", "heading", "altitude", "speed", "charge",
   "charge-fill", "charge-time", "mode", "condition", "weather-countdown",
-  "stick-pad", "pad-hover", "gauge", "minimap", "vehicle", "mission-note", "impact-halo", "scope", "scope-range",
+  "stick-pad", "pad-hover", "gauge", "minimap", "vehicle", "mission-note", "combat-log", "impact-halo", "scope", "scope-range",
   "auto-flight", "auto-label", "bomb-fire", "gun-fire", "bomb-ammo", "gun-ammo", "season"
 ].map(id => [id, document.getElementById(id)]));
 
@@ -5527,7 +5588,7 @@ function updateHUD() {
     throttle > 0 ? "前进 ×" + throttle : throttle < 0 ? "倒退 ×1" : idle;
   ui["pad-hover"].textContent = idle;
   ui["pad-hover"].setAttribute("aria-label", idle + "或恢复");
-  const { bombs, rounds, autoMode, status, impact } = game.state;
+  const { bombs, rounds, autoMode, status } = game.state;
   ui["bomb-ammo"].textContent = bombs;
   ui["gun-ammo"].textContent = rounds;
   ui["bomb-fire"].disabled = bombs === 0;
@@ -5535,7 +5596,6 @@ function updateHUD() {
   ui["auto-flight"].setAttribute("aria-pressed", String(autoMode !== "off"));
   ui["auto-label"].textContent = autoMode === "return" ? "返航补能" : autoMode === "tour" ? "巡航中" : "自动巡航";
   if (ui["mission-note"].textContent !== status) ui["mission-note"].textContent = status;
-  ui["impact-halo"].style.opacity = Math.min(impact * 0.95, 0.68);
   ui["pad-hover"].setAttribute("aria-pressed", String(throttle === 0));
   const cloudPosition = camera.y > 350 && camera.y < 528 ? " · 云层内" : camera.y >= 528 ? " · 云层上方" : "";
   ui.condition.textContent = seasons[environment.seasonIndex] + " · " + environment.mode + cloudPosition;
@@ -5668,7 +5728,49 @@ function tuneResolution(now, delta) {
   resolutionFast = 0;
 }
 
+const resultIcons = {
+  hit: ["命中", '<circle cx="12" cy="12" r="8"/><path d="M12 1v4m0 14v4M1 12h4m14 0h4m-15 0 3 3 5-6"/>'],
+  miss: ["未命中", '<path d="M3 8V4h4m10 0h4v4M3 16v4h4m10 0h4v-4M8 8l8 8M16 8l-8 8"/>'],
+  impact: ["撞击", '<path d="M12 2 3 5v6q0 7 9 11 9-4 9-11V5ZM13 6l-4 7h5l-2 5"/>']
+};
+
+function renderFeedback() {
+  const log = ui["combat-log"], halo = ui["impact-halo"];
+  const results = game.state.feedback;
+  if (!results.length && !log.firstElementChild) return;
+  const time = flight.state.elapsed;
+  while (log.firstElementChild && log.firstElementChild.result !== results[0]) log.firstElementChild.remove();
+  if (!results.length) {
+    halo.style.opacity = 0;
+    return;
+  }
+  results.forEach((result, index) => {
+    let row = log.children[index];
+    if (!row) {
+      const [label, icon] = resultIcons[result.type];
+      row = document.createElement("div");
+      row.result = result;
+      row.dataset.result = result.type;
+      const detail = result.type === "impact" ? "<b>−8%</b>"
+        : result.combo > 1 ? "<em>连击<b>×" + result.combo + "</b></em>" : "";
+      row.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' + icon + '</svg><span>' + label + '</span>' + detail;
+      log.append(row);
+    }
+    const age = time - result.time, left = result.until - time;
+    const pop = Math.max(0, 1 - age / .24) ** 2;
+    const fold = Math.max(0, 1 - left / .45);
+    row.style.opacity = Math.min(1, .22 + age * 7, left / .8);
+    row.style.setProperty("--pop", 1 + pop * (result.combo > 1 ? .32 : .16));
+    row.style.setProperty("--fold", fold * fold);
+  });
+  const latest = results[results.length - 1];
+  const impact = latest.type === "impact";
+  if (halo.dataset.result !== latest.type) halo.dataset.result = latest.type;
+  halo.style.opacity = (impact ? .7 : .52) * Math.max(0, 1 - (time - latest.time) / (impact ? .9 : .7));
+}
+
 function renderScene(camera, height) {
+  renderFeedback();
   const sight = phase === "playing" && game.scope();
   const tracking = !!sight && sight.progress > 0;
   if (ui.scope.hidden === tracking) {
