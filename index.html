@@ -5606,15 +5606,26 @@ function createSound(ctx, island, flight) {
   const { summit } = island.landmarks;
   const clamp = x => Math.max(0, Math.min(1, x));
   const random = Math.random;
-  const master = ctx.createGain(), ambience = ctx.createGain(), limiter = ctx.createDynamicsCompressor();
+  const master = ctx.createGain(), limiter = ctx.createDynamicsCompressor();
   limiter.threshold.value = -12;
   limiter.knee.value = 8;
   limiter.ratio.value = 8;
   limiter.attack.value = .003;
   limiter.release.value = .18;
-  ambience.connect(limiter);
   limiter.connect(master).connect(ctx.destination);
   master.gain.value = 0;
+
+  function channel(level, output) {
+    const bus = ctx.createGain();
+    bus.gain.value = level;
+    bus.connect(output);
+    return bus;
+  }
+  const background = channel(1, limiter), ambience = channel(1, background);
+  const climate = channel(.26, ambience), nature = channel(.57, ambience);
+  const motion = channel(.40, ambience), strings = channel(.68, background);
+  const weapons = channel(1.22, limiter), feedback = channel(1.62, limiter);
+  const impacts = channel(.78, limiter);
 
   // Only the raw noise excitation is shared. Filters, playback rate and envelopes run on the audio clock.
   const white = ctx.createBuffer(2, ctx.sampleRate * 3, ctx.sampleRate);
@@ -5643,48 +5654,56 @@ function createSound(ctx, island, flight) {
     return { node:osc, frequency:osc.frequency };
   }
 
-  function layer(type) {
-    const gain = ctx.createGain();
-    gain.gain.value = 0;
-    gain.connect(ambience);
+  function layer(type, output = motion) {
+    const gain = channel(0, output);
     const voice = source(type, 100, ctx.currentTime, gain);
     return (volume, freq) => {
       gain.gain.setTargetAtTime(volume, ctx.currentTime, .11);
       voice.frequency.setTargetAtTime(freq, ctx.currentTime, .10);
     };
   }
-  const wind = layer("lowpass"), gust = layer("bandpass"), weather = layer("bandpass");
+  const wind = layer("lowpass", climate), gust = layer("bandpass", climate), weather = layer("bandpass", climate);
   const turbine = layer("sine"), jet = layer("bandpass"), engine = layer("triangle");
   const motor = layer("bandpass");
-  const road = layer("lowpass"), wake = layer("bandpass"), season = layer("bandpass");
+  const road = layer("lowpass"), wake = layer("bandpass"), season = layer("bandpass", nature);
 
-  function burst(type, from, to, volume, duration, delay = 0, output = limiter, attack = .004) {
+  function burst(type, from, to, volume, duration, delay = 0, output, attack = .004) {
     const t = ctx.currentTime + delay;
-    const env = ctx.createGain();
-    env.connect(output);
+    const env = channel(0, output);
     const voice = source(type, from, t, env);
     voice.frequency.setValueAtTime(from, t);
     voice.frequency.exponentialRampToValueAtTime(to, t + duration);
     env.gain.setValueAtTime(0, t);
     env.gain.linearRampToValueAtTime(volume, t + attack);
+    // Give shots and bomb launches a short body without pushing up their peaks.
+    if (output === weapons) env.gain.setValueAtTime(volume, t + attack + .012);
     env.gain.exponentialRampToValueAtTime(.00001, t + duration);
     voice.node.stop(t + duration + .01);
   }
-  function pan(value) {
+  function pan(value, output) {
     const p = ctx.createStereoPanner();
     p.pan.value = value;
-    p.connect(limiter);
+    p.connect(output);
     return p;
   }
 
   function play(kind, amount = 1, point) {
-    let output = limiter;
+    const firing = kind === "gun" || kind === "bomb";
+    const cue = kind === "hit" || kind === "miss" || kind === "impact";
+    let output = firing ? weapons : cue ? feedback : impacts;
+    if (firing || cue || kind === "blast") {
+      // Hold one dip across a burst, then ease back to the previous mix.
+      const now = ctx.currentTime;
+      background.gain.cancelScheduledValues(now);
+      background.gain.setTargetAtTime(.6, now, .018);
+      background.gain.setTargetAtTime(1, now + .32, .26);
+    }
     let level = 1;
     if (point) {
       const dx = point.x - camera.x, dz = point.z - camera.z;
       const distance = Math.hypot(dx, point.y - camera.y, dz);
-      level = 1 / (1 + distance / 135);
-      output = pan((dx * Math.cos(camera.yaw) + dz * Math.sin(camera.yaw)) / (1 + distance));
+      level = 1 / (1 + distance / 225);
+      output = pan((dx * Math.cos(camera.yaw) + dz * Math.sin(camera.yaw)) / (1 + distance), output);
     }
     const fx = (type, from, to, volume, duration, delay) =>
       burst(type, from, to, volume * level, duration, delay, output);
@@ -5737,7 +5756,7 @@ function createSound(ctx, island, flight) {
     const distance = Math.hypot(camera.x - summit.x, 1.5 * (camera.y - summit.y), camera.z - summit.z);
     if (!near && distance <= 330) {
       near = true;
-      music = spring(ctx, limiter);
+      music = spring(ctx, strings);
     } else if (near && distance > 460) {
       near = false;
       music.fade();
@@ -5746,13 +5765,13 @@ function createSound(ctx, island, flight) {
       vehicle = state.vehicle;
       if (vehicle === "boat") play("splash", .59);
       if (vehicle === "car") play("dirt", .43);
-      if (vehicle === "flight") burst("bandpass", 300, 2400, .44, .83, 0, ambience, .09);
+      if (vehicle === "flight") burst("bandpass", 300, 2400, .44, .83, 0, motion, .09);
     }
     const slot = Math.floor(w.time / 12);
     if (w.flash > 0 && slot !== strike) {
       strike = slot;
       const power = w.strikePower;
-      const thunder = pan(w.lightningX * .82);
+      const thunder = pan(w.lightningX * .82, climate);
       const lag = .34 + (1 - power) * 1.36;
       burst("lowpass", 3200, 260, power * 1.12, .72, lag, thunder);
       burst("lowpass", 540, 72, .68 + power * 1.1, 4.5, lag + .025, thunder, .12);
@@ -5760,7 +5779,7 @@ function createSound(ctx, island, flight) {
     }
     if (now < nextMix) return;
     nextMix = now + .05;
-    ambience.gain.setTargetAtTime(near && now < music.end ? .28 : 1, now, .26);
+    ambience.gain.setTargetAtTime(near && now < music.end ? .5 : 1, now, .26);
     const air = vehicle === "flight", boat = vehicle === "boat";
     const speed = clamp(state.speed / 100), drive = clamp(state.horizontalSpeed / 55);
     const surge = .82 + .12 * Math.sin(now * 1.69) + .06 * Math.sin(now * 4.27);
@@ -5792,23 +5811,23 @@ function createSound(ctx, island, flight) {
       nextDetail = now + 2.1 + random() * 3.6;
       if (s === 0) {
         const f = 1760 + random() * 620;
-        burst("sine", f, f * 1.64, .033 * calm, .28, 0, ambience, .054);
-        burst("sine", f * 1.3, f * .87, .026 * calm, .24, .15, ambience, .038);
+        burst("sine", f, f * 1.64, .033 * calm, .28, 0, nature, .054);
+        burst("sine", f * 1.3, f * .87, .026 * calm, .24, .15, nature, .038);
       } else if (s === 1) {
-        for (let i = 0; i < 5; i++) burst("sine", 4290, 4030, .012 * calm, .083, i * .093, ambience, .016);
+        for (let i = 0; i < 5; i++) burst("sine", 4290, 4030, .012 * calm, .083, i * .093, nature, .016);
       } else if (s === 2) {
-        for (let i = 0; i < 9; i++) burst("bandpass", 2500 + random() * 2400, 1430, .15 * calm, .34, random() * .75, ambience, .04);
+        for (let i = 0; i < 9; i++) burst("bandpass", 2500 + random() * 2400, 1430, .15 * calm, .34, random() * .75, nature, .04);
       } else {
-        burst("sine", 415 + 120 * breeze, 660, .018 + breeze * .017, 2.9, 0, ambience, .78);
+        burst("sine", 415 + 120 * breeze, 660, .018 + breeze * .017, 2.9, 0, nature, .78);
       }
     }
     if (now >= nextDrop && rain + snow > .025) {
       nextDrop = now + (.04 + random() * .14) / (rain + snow);
-      if (snow) burst("bandpass", 4600, 1900, snow * .08, .23, 0, ambience, .034);
+      if (snow) burst("bandpass", 4600, 1900, snow * .08, .23, 0, climate, .034);
       else {
-        burst("bandpass", 1750 + random() * 3300, 810, rain * .28, .14, 0, ambience);
+        burst("bandpass", 1750 + random() * 3300, 810, rain * .28, .14, 0, climate);
         const drop = 670 + random() * 1500;
-        burst("sine", drop, drop * 1.6, rain * .043, .098, .005, ambience);
+        burst("sine", drop, drop * 1.6, rain * .043, .098, .005, climate);
       }
     }
   }
