@@ -309,6 +309,9 @@ kbd { font:600 12px Menlo,monospace; background:rgba(242,250,246,.09); border:1p
 .weapon-button .weapon-label { font-size:11px; white-space:nowrap }
 .weapon-button:active { border-color:var(--accent); background:#284944 }
 #flight-profile { display:grid; gap:8px; justify-items:start }
+.flight-actions { display:flex; gap:6px }
+#sound { display:grid; place-items:center; padding:0; min-width:38px; min-height:38px }
+#sound[aria-pressed="true"] .muted,#sound[aria-pressed="false"] .audible { display:none }
 #auto-flight { min-height:38px; white-space:nowrap }
 #auto-flight[aria-pressed="true"] { color:var(--accent); border-color:#ffc587b0; background:#254943eb }
 #auto-flight kbd { margin-left:5px }
@@ -370,7 +373,8 @@ kbd { font:600 12px Menlo,monospace; background:rgba(242,250,246,.09); border:1p
   #combat-log { top:calc(50% + 22px) }
 }
 @media (max-width:680px) {
-  #auto-flight { margin-top:34px }
+  .flight-actions { margin-top:44px }
+  #auto-flight kbd { display:none }
   #mission-note { top:143px }
 }
 @media (max-height:410px) and (orientation:landscape) {
@@ -453,9 +457,18 @@ kbd { font:600 12px Menlo,monospace; background:rgba(242,250,246,.09); border:1p
     <div class="hud-top">
       <div id="flight-profile">
         <span class="sign"><b>2046</b> 海岛飞行</span>
-        <button id="auto-flight" class="hud-button" type="button" aria-pressed="false">
-          <span id="auto-label">自动巡航</span><kbd aria-hidden="true">R</kbd>
-        </button>
+        <div class="flight-actions">
+          <button id="auto-flight" class="hud-button" type="button" aria-pressed="false">
+            <span id="auto-label">自动巡航</span><kbd aria-hidden="true">R</kbd>
+          </button>
+          <button id="sound" class="hud-button" type="button" aria-pressed="true" aria-label="游戏声音" title="声音开关 (M)">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 9h4l5-4v14l-5-4H3z"/>
+              <path class="audible" d="M16 8q3 4 0 8m3-11q5 7 0 14"/>
+              <path class="muted" d="m16 9 6 6m0-6-6 6"/>
+            </svg>
+          </button>
+        </div>
       </div>
       <div class="compass"><div class="ticks" aria-hidden="true"></div><span id="heading">北 000°</span></div>
       <div class="hud-nav">
@@ -795,8 +808,8 @@ function createIsland(inputSeed) {
     const ez = Math.abs(sine * hx) + Math.abs(cosine * hz);
     indexSolid({ type: 'box', x, y, z, hx, hy, hz, cosine, sine }, x - ex, z - ez, x + ex, z + ez);
   }
-  function addSolidEllipsoid(x, y, z, hx, hy, hz) {
-    indexSolid({ type: 'ellipsoid', x, y, z, hx, hy, hz }, x - hx, z - hz, x + hx, z + hz);
+  function addSolidEllipsoid(x, y, z, hx, hy, hz, material = "wood") {
+    indexSolid({ type: 'ellipsoid', x, y, z, hx, hy, hz, material }, x - hx, z - hz, x + hx, z + hz);
   }
   function addSolidBough(a, b, start, end) {
     const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
@@ -846,7 +859,7 @@ function createIsland(inputSeed) {
         if (!hulls) continue;
         for (const hull of hulls) {
           if (hull.type === 'triangle') {
-            if (!vegetationOnly && nearTriangle(hull, x, y, z, radius)) return true;
+            if (!vegetationOnly && nearTriangle(hull, x, y, z, radius)) return "metal";
             continue;
           }
           const dx = x - hull.x, dy = y - hull.y, dz = z - hull.z;
@@ -855,26 +868,29 @@ function createIsland(inputSeed) {
             const u = Math.max(0, Math.abs(dx * hull.cosine + dz * hull.sine) - hull.hx);
             const v = Math.max(0, Math.abs(dy) - hull.hy);
             const w = Math.max(0, Math.abs(-dx * hull.sine + dz * hull.cosine) - hull.hz);
-            if (u * u + v * v + w * w <= radius * radius) return true;
+            if (u * u + v * v + w * w <= radius * radius) return "metal";
           } else if (hull.type === 'ellipsoid') {
             if (Math.abs(dy) > hull.hy + radius) continue;
-            if ((dx / (hull.hx + radius)) ** 2 + (dy / (hull.hy + radius)) ** 2 + (dz / (hull.hz + radius)) ** 2 <= 1) return true;
+            if ((dx / (hull.hx + radius)) ** 2 + (dy / (hull.hy + radius)) ** 2 + (dz / (hull.hz + radius)) ** 2 <= 1) return hull.material;
           } else {
             if (dy < Math.min(0, hull.dy) - hull.start - radius || dy > Math.max(0, hull.dy) + hull.start + radius) continue;
             const t = clamp((dx * hull.dx + dy * hull.dy + dz * hull.dz) * hull.invLength);
             const r = mix(hull.start, hull.end, t) + radius;
-            if ((dx - hull.dx * t) ** 2 + (dy - hull.dy * t) ** 2 + (dz - hull.dz * t) ** 2 <= r * r) return true;
+            if ((dx - hull.dx * t) ** 2 + (dy - hull.dy * t) ** 2 + (dz - hull.dz * t) ** 2 <= r * r) return "wood";
           }
         }
       }
     }
     return false;
   }
-  function solidAt(x, y, z, radius = 0) {
+  function materialAt(x, y, z, radius = 0) {
     return scanSolids(x, y, z, Math.max(0, radius), false);
   }
+  function solidAt(x, y, z, radius) {
+    return !!materialAt(x, y, z, radius);
+  }
   function hitScenery(x, y, z) {
-    return scanSolids(x, y, z, 0, true);
+    return !!scanSolids(x, y, z, 0, true);
   }
 
   function builder() {
@@ -1719,7 +1735,7 @@ function createIsland(inputSeed) {
           tile.rockLevels[i] = y;
           const rise = size * mix(0.44, 1.15, hash(key, 0, 184));
           addSolidEllipsoid(x + size * 0.01, y + 0.08 + rise * 0.29, z + size * 0.07,
-            size * 0.44, rise * 0.37, size * (shore ? 0.32 : 0.38));
+            size * 0.44, rise * 0.37, size * (shore ? 0.32 : 0.38), "stone");
         }
       } else {
         if (!detail) continue;
@@ -1848,6 +1864,7 @@ function createIsland(inputSeed) {
     }
   }
 
+  let summit = { x:0, y:0, z:0 };
   function buildTile(tile, detail) {
     const mesh = builder();
     mesh.captureSolids = !detail;
@@ -1863,6 +1880,7 @@ function createIsland(inputSeed) {
           const x = startX + i * step;
           const z = startZ + j * step;
           let y = heightAt(x, z);
+          if (!detail && y > summit.y) summit = { x, y, z };
           // Bridge edges to a lower-density neighbor using its samples.
           const rowEdge = j === 0 || j === segments;
           const columnEdge = i === 0 || i === segments;
@@ -2034,10 +2052,10 @@ function createIsland(inputSeed) {
   start.pitch = -0.10;
   return {
     // Conservative envelope of the bounded terrain terms plus the tallest built prop.
-    seed, seasonIndex, collisionCeiling: 930, heightAt, surfaceAt, waterAt, blocked, solidAt, hitScenery, start,
+    seed, seasonIndex, collisionCeiling: 930, heightAt, surfaceAt, waterAt, blocked, solidAt, materialAt, hitScenery, start,
     tiles, water: finish(riverMesh), flowerPatches,
     makeFine: (tile) => buildTile(tile, true),
-    landmarks: { waterfall, ruins, river, road },
+    landmarks: { waterfall, ruins, river, road, summit },
     probeSites: placeProbes()
   };
 }
@@ -2303,6 +2321,7 @@ function createFlight(island, lookElement) {
   }
 
   function sweep(x, y, z, surface, ride, dt, landing) {
+    state.contact = "cliff";
     const fromX = camera.x, fromY = camera.y, fromZ = camera.z;
     const dx = x - fromX, dy = y - fromY, dz = z - fromZ;
     const clearAbove = Math.min(fromY, y) - clearance > (island.collisionCeiling ?? Infinity);
@@ -2326,7 +2345,10 @@ function createFlight(island, lookElement) {
         return null;
       }
       ny = clamp(ny, floor, ceiling);
-      if (!clearAbove && solidAt(nx, ny, nz)) return null;
+      if (!clearAbove && solidAt(nx, ny, nz)) {
+        state.contact = island.materialAt?.(nx, ny, nz, hull) || "stone";
+        return null;
+      }
       camera.x = nx;
       camera.y = ny;
       camera.z = nz;
@@ -4753,6 +4775,7 @@ function createWeather(seed, seasonIndex = seed & 3) {
     const delay = random(strike, 0x0f6c72c5) * unit;
     const age = secondsIntoMinute - (slot * 12 + 1.2 + delay * 7);
     const peak = .16 + .84 * random(strike, 0xfe731250) * unit;
+    out.strikePower = peak;
     out.flash = smoothing(age / .063) * (1 - smoothing((age - .063) / .46)) * peak;
     out.lightningX = random(strike, 0x5e62aa0f) * unit * 2 - 1;
   }
@@ -4805,7 +4828,7 @@ return createWeather;
 })();
 
 const createGameplay = (() => {
-function createGameplay(island, flight) {
+function createGameplay(island, flight, play = () => {}) {
   const { camera } = flight;
   const state = { bombs: 10, rounds: 300, autoMode: "off", status: "", impact: 0, feedback: [] };
   const probes = (island.probeSites ?? []).map((site, index) => ({
@@ -4865,6 +4888,7 @@ function createGameplay(island, flight) {
     combo = type === "hit" ? (time - lastHit <= 22 ? combo + 1 : 1) : 0;
     if (type === "hit") lastHit = time;
     state.feedback.push({ type, time, until: time + 4, combo });
+    play(type, combo);
   }
 
   function newRoute() {
@@ -5008,6 +5032,7 @@ function createGameplay(island, flight) {
     });
     if (bomb) {
       state.bombs -= 1;
+      play("bomb");
     } else {
       state.rounds -= 1;
       // Place the first-person flash just below and right of the aiming ray.
@@ -5025,6 +5050,8 @@ function createGameplay(island, flight) {
   function effect(kind, x, y, z, size, ttl, direction = [0, 0, 0]) {
     if (effects.length >= 54) effects.shift();
     effects.push({ kind, x, y, z, size, age: 0, ttl, vx: direction[0], vy: direction[1], vz: direction[2] });
+    if (kind === "muzzle") play("gun");
+    if (kind === "blast") play(kind, size, effects[effects.length - 1]);
   }
 
   function destroy(probe, x, y, z) {
@@ -5285,6 +5312,8 @@ function createGameplay(island, flight) {
           const wet = !target && Number.isFinite(water) && y <= water + 0.35;
           const impactY = Math.max(y, ground) + 0.05;
           if (!target) {
+            const material = wet ? "splash" : scenery && island.materialAt?.(x, y, z, shot.size);
+            play(material || "dirt", bomb ? .9 : .35, { x, y, z });
             effect(wet ? "splash" : "spark", x, impactY, z, bomb ? 6 : 1.4, bomb ? 1.1 : 0.32);
             if (bomb) effect("blast", x, impactY, z, wet ? 8 : 11, 1.25);
           }
@@ -5502,9 +5531,298 @@ function createWildlife(island) {
 return createWildlife;
 })();
 
+// Vivaldi, La primavera RV 269, Allegro, opening through the first cadence.
+// Amsterdam, Le Cène, 1725, Op. 8 no. 1. Pitch number and duration in sixteenths.
+function spring(ctx, output) {
+  const group = ctx.createGain();
+  group.gain.value = 1.35;
+  group.connect(output);
+  const echo = ctx.createDelay();
+  echo.delayTime.value = .083;
+  const reflection = ctx.createGain();
+  reflection.gain.value = .15;
+  group.connect(echo).connect(reflection).connect(output);
+
+  const v1 = [80,2,80,2,80,2,78,1,76,1,83,6,83,1,81,1];
+  const v2 = [76,2,76,2,76,2,76,2,80,6,80,1,78,1];
+  const va = [71,2,71,2,71,2,71,2,64,6,68,1,69,1];
+  const vc = [52,4,52,4,52,4,52,4];
+  const a = [83,2,81,1,80,1,81,2,83,2,85,2,83,4,76,2];
+  const b = [80,2,78,1,76,1,78,2,80,2,81,2,80,4,80,2];
+  const c = [64,4,64,4,69,2,64,4,64,2];
+  const solo = [76,2,...v1,...v1,80,2,81,1,83,1,81,2,80,2,78,2,75,2,71,2,
+    76,2,...v1,...v1,80,2,81,1,83,1,81,2,80,2,78,4,0,2,
+    76,2,...a,...a,85,2,83,4,81,2,80,2,78,1,76,1,80,1,78,1,80,1,78,1,76,4];
+  const unit = 15 / 138;
+  const start = ctx.currentTime + .045;
+  const partials = [0,1,.55,.41,.24,.21,.12,.15,.07,.05,.04,.025,.015];
+  const bowed = ctx.createPeriodicWave(new Float32Array(partials.length), new Float32Array(partials));
+  function part(notes, level, pan, cents) {
+    const string = ctx.createOscillator(), bow = ctx.createGain(), seat = ctx.createStereoPanner();
+    string.setPeriodicWave(bowed);
+    string.detune.value = cents;
+    seat.pan.value = pan;
+    string.connect(bow).connect(seat).connect(group);
+    const vibrato = ctx.createOscillator(), depth = ctx.createGain();
+    vibrato.frequency.value = 5.4 + pan;
+    depth.gain.value = 5;
+    vibrato.connect(depth).connect(string.detune);
+    const gain = bow.gain;
+    gain.value = 0;
+    let tick = 0;
+    for (let i = 0; i < notes.length; i += 2) {
+      const pitch = notes[i], length = notes[i + 1];
+      if (pitch) {
+        const t = start + tick * unit, d = length * unit;
+        const volume = level * (tick >= 48 && tick < 96 ? .63 : 1) * (length === 1 ? .82 : 1);
+        string.frequency.setValueAtTime(440 * 2 ** ((pitch - 69) / 12), t);
+        gain.setValueAtTime(0, t);
+        gain.linearRampToValueAtTime(volume, t + .024);
+        gain.linearRampToValueAtTime(volume * .74, t + d * .64);
+        gain.linearRampToValueAtTime(0, t + d * .98);
+      }
+      tick += length;
+    }
+    string.start(start);
+    vibrato.start(start);
+    string.stop(start + tick * unit);
+    vibrato.stop(start + tick * unit);
+    return start + tick * unit;
+  }
+  const end = part(solo, .092, -.28, 2);
+  part(solo, .052, -.58, -5);
+  part([71,2,...v2,...v2,76,2,78,1,80,1,78,2,76,2,75,4,0,2,
+    71,2,...v2,...v2,76,2,78,1,80,1,78,2,76,2,75,4,0,2,
+    80,2,...b,...b,81,2,80,4,78,2,76,4,75,4,76,4], .074, .4, -2);
+  const viola = [68,2,...va,...va,71,2,71,2,73,2,73,2,66,4,0,2];
+  part([...viola,...viola,68,2,...c,...c,69,2,64,4,73,2,71,4,71,4,68,4], .065, .16, 3);
+  const bass = [52,2,...vc,...vc,52,2,52,2,45,2,45,2,47,4,0,2];
+  part([...bass,...bass,52,2,...vc,...vc,52,4,52,2,47,2,52,2,40,2,59,2,47,2,40,4], .109, .05, 0);
+  return { end, fade: () => group.gain.setTargetAtTime(0, ctx.currentTime, .36) };
+}
+
+function createSound(ctx, island, flight) {
+  const { camera, state } = flight;
+  const { summit } = island.landmarks;
+  const clamp = x => Math.max(0, Math.min(1, x));
+  const random = Math.random;
+  const master = ctx.createGain(), ambience = ctx.createGain(), limiter = ctx.createDynamicsCompressor();
+  limiter.threshold.value = -12;
+  limiter.knee.value = 8;
+  limiter.ratio.value = 8;
+  limiter.attack.value = .003;
+  limiter.release.value = .18;
+  ambience.connect(limiter);
+  limiter.connect(master).connect(ctx.destination);
+  master.gain.value = 0;
+
+  // Only the raw noise excitation is shared. Filters, playback rate and envelopes run on the audio clock.
+  const white = ctx.createBuffer(2, ctx.sampleRate * 3, ctx.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = white.getChannelData(ch);
+    for (let i = 0; i < data.length; i++) data[i] = random() * 2 - 1;
+  }
+  function source(type, hz, when, output) {
+    if (type === "bandpass" || type === "lowpass") {
+      const noise = ctx.createBufferSource(), filter = ctx.createBiquadFilter();
+      noise.buffer = white;
+      noise.loop = true;
+      noise.playbackRate.value = .79 + random() * .4;
+      filter.type = type;
+      filter.frequency.value = hz;
+      filter.Q.value = type === "bandpass" ? 1.25 : .4;
+      noise.connect(filter).connect(output);
+      noise.start(when, random() * white.duration);
+      return { node:noise, frequency:filter.frequency };
+    }
+    const osc = ctx.createOscillator();
+    osc.type = type;
+    osc.frequency.value = hz;
+    osc.connect(output);
+    osc.start(when);
+    return { node:osc, frequency:osc.frequency };
+  }
+
+  function layer(type) {
+    const gain = ctx.createGain();
+    gain.gain.value = 0;
+    gain.connect(ambience);
+    const voice = source(type, 100, ctx.currentTime, gain);
+    return (volume, freq) => {
+      gain.gain.setTargetAtTime(volume, ctx.currentTime, .11);
+      voice.frequency.setTargetAtTime(freq, ctx.currentTime, .10);
+    };
+  }
+  const wind = layer("lowpass"), gust = layer("bandpass"), weather = layer("bandpass");
+  const turbine = layer("sine"), jet = layer("bandpass"), engine = layer("triangle");
+  const motor = layer("bandpass");
+  const road = layer("lowpass"), wake = layer("bandpass"), season = layer("bandpass");
+
+  function burst(type, from, to, volume, duration, delay = 0, output = limiter, attack = .004) {
+    const t = ctx.currentTime + delay;
+    const env = ctx.createGain();
+    env.connect(output);
+    const voice = source(type, from, t, env);
+    voice.frequency.setValueAtTime(from, t);
+    voice.frequency.exponentialRampToValueAtTime(to, t + duration);
+    env.gain.setValueAtTime(0, t);
+    env.gain.linearRampToValueAtTime(volume, t + attack);
+    env.gain.exponentialRampToValueAtTime(.00001, t + duration);
+    voice.node.stop(t + duration + .01);
+  }
+  function pan(value) {
+    const p = ctx.createStereoPanner();
+    p.pan.value = value;
+    p.connect(limiter);
+    return p;
+  }
+
+  function play(kind, amount = 1, point) {
+    let output = limiter;
+    let level = 1;
+    if (point) {
+      const dx = point.x - camera.x, dz = point.z - camera.z;
+      const distance = Math.hypot(dx, point.y - camera.y, dz);
+      level = 1 / (1 + distance / 135);
+      output = pan((dx * Math.cos(camera.yaw) + dz * Math.sin(camera.yaw)) / (1 + distance));
+    }
+    const fx = (type, from, to, volume, duration, delay) =>
+      burst(type, from, to, volume * level, duration, delay, output);
+    if (kind === "gun") {
+      fx("bandpass", 3600 + random() * 700, 460, 1.05, .16);
+      fx("sine", 184, 47, .36, .15);
+      fx("lowpass", 1200, 180, .41, .32, .035);
+    } else if (kind === "bomb") {
+      fx("triangle", 260, 48, .34, .35);
+      fx("bandpass", 400, 2700, .84, .54, .035);
+    } else if (kind === "blast") {
+      fx("lowpass", 2200, 70, 1.7, 1.45);
+      fx("sine", 128, 32, .55, .88);
+      fx("bandpass", 620, 90, .93, 1.6, .09);
+    } else if (kind === "hit") {
+      fx("sine", 1240, 1740, .14, .29, .055);
+      if (amount > 1) {
+        // A rising scanner sweep and a bright electrical snap for the visible combo.
+        fx("triangle", 580, Math.min(3200, 1440 + amount * 215), .17, .6, .19);
+        fx("bandpass", 4800, 1300, .25, .39, .29);
+      }
+    } else if (kind === "miss") {
+      fx("sine", 550, 155, .11, .35);
+    } else if (kind === "impact") {
+      fx("sawtooth", 165, 42, .22, .65, .12);
+      fx("bandpass", 5000, 410, .45, .46, .14);
+    } else if (kind === "splash") {
+      fx("bandpass", 640, 3600, amount * 1.22, .68);
+      fx("lowpass", 1800, 550, amount * .87, .74, .11);
+    } else {
+      level *= amount;
+      fx("lowpass", kind === "cliff" ? 450 : 1250, 90, 1.35, .5);
+      fx("sine", 116, 42, .38, .34);
+      if (kind === "metal") {
+        fx("sine", 1402, 1343, .15, .76);
+        fx("triangle", 873, 768, .16, .67);
+      } else if (kind === "wood") {
+        for (let i = 0; i < 4; i++) fx("bandpass", 2400, 670, .79, .12, i * .042);
+      } else if (kind === "stone" || kind === "cliff") {
+        fx("lowpass", 680, 85, 1.13, .87, .08);
+        fx("bandpass", 4100, 760, .53, .38, .045);
+      }
+    }
+  }
+
+  let vehicle = state.vehicle, nextMix = 0, nextDetail = 0, nextDrop = 0, strike = -1;
+  let near = false, music;
+  function update(w) {
+    const now = ctx.currentTime;
+    const distance = Math.hypot(camera.x - summit.x, 1.5 * (camera.y - summit.y), camera.z - summit.z);
+    if (!near && distance <= 330) {
+      near = true;
+      music = spring(ctx, limiter);
+    } else if (near && distance > 460) {
+      near = false;
+      music.fade();
+    }
+    if (vehicle !== state.vehicle) {
+      vehicle = state.vehicle;
+      if (vehicle === "boat") play("splash", .59);
+      if (vehicle === "car") play("dirt", .43);
+      if (vehicle === "flight") burst("bandpass", 300, 2400, .44, .83, 0, ambience, .09);
+    }
+    const slot = Math.floor(w.time / 12);
+    if (w.flash > 0 && slot !== strike) {
+      strike = slot;
+      const power = w.strikePower;
+      const thunder = pan(w.lightningX * .82);
+      const lag = .34 + (1 - power) * 1.36;
+      burst("lowpass", 3200, 260, power * 1.12, .72, lag, thunder);
+      burst("lowpass", 540, 72, .68 + power * 1.1, 4.5, lag + .025, thunder, .12);
+      burst("lowpass", 260, 62, .48 + power, 4, lag + .64, thunder, .31);
+    }
+    if (now < nextMix) return;
+    nextMix = now + .05;
+    ambience.gain.setTargetAtTime(near && now < music.end ? .28 : 1, now, .26);
+    const air = vehicle === "flight", boat = vehicle === "boat";
+    const speed = clamp(state.speed / 100), drive = clamp(state.horizontalSpeed / 55);
+    const surge = .82 + .12 * Math.sin(now * 1.69) + .06 * Math.sin(now * 4.27);
+    const breeze = w.wind * surge;
+    const rain = w.rain * clamp((548 - camera.y) / 138);
+    const snow = w.snow * clamp((592 - camera.y) / 141);
+    wind(.14 + .38 * breeze + .18 * speed, 140 + breeze * 500 + speed * 430);
+    gust(.015 + .14 * breeze + .065 * speed, 460 + breeze * 920 + speed * 740);
+    weather(rain * .17 + snow * .11, snow ? 1080 + 840 * breeze : 3150 + 800 * rain);
+
+    // Idle turbine, jet wash, tire noise and propeller wash follow actual motion, including reverse.
+    const thrust = clamp(speed + (state.verticalLift ? .4 : 0));
+    turbine(air ? .018 + thrust * .021 : 0, 132 + thrust * 198 + 3 * Math.sin(now * 4));
+    jet(air ? .18 + thrust * .25 : 0, 250 + thrust * 1080 + 27 * surge);
+    const wave = Math.sin(w.time * 2.45 + camera.x * .019 - camera.z * .015);
+    const rpm = boat ? 79 + drive * (149 + wave * 7) : 51 + 108 * drive + 2 * Math.sin(now * 31);
+    engine(air ? 0 : .046 + drive * .04, rpm);
+    motor(air ? 0 : .15 + drive * .16, rpm * (boat ? 3 : 2));
+    road(vehicle === "car" ? drive * (.32 + .09 * Math.sin(now * 17)) : 0, 610 + 420 * drive);
+    wake(boat ? .06 + drive * (.18 - .062 * wave) : 0, 1430 + 1390 * drive);
+
+    const calm = (1 - .79 * rain) * (1 - .56 * snow) * (1 - .64 * speed);
+    const s = w.seasonIndex;
+    if (s === 0) season(.024 * calm, 1650 + 380 * surge);
+    if (s === 1) season(.053 * calm * (.7 + .3 * Math.sin(now * 38)), 5300 + 255 * surge);
+    if (s === 2) season(.082 * calm * surge, 2040 + 1200 * breeze);
+    if (s === 3) season(.086 * surge, 710 + 420 * breeze);
+    if (now >= nextDetail) {
+      nextDetail = now + 2.1 + random() * 3.6;
+      if (s === 0) {
+        const f = 1760 + random() * 620;
+        burst("sine", f, f * 1.64, .033 * calm, .28, 0, ambience, .054);
+        burst("sine", f * 1.3, f * .87, .026 * calm, .24, .15, ambience, .038);
+      } else if (s === 1) {
+        for (let i = 0; i < 5; i++) burst("sine", 4290, 4030, .012 * calm, .083, i * .093, ambience, .016);
+      } else if (s === 2) {
+        for (let i = 0; i < 9; i++) burst("bandpass", 2500 + random() * 2400, 1430, .15 * calm, .34, random() * .75, ambience, .04);
+      } else {
+        burst("sine", 415 + 120 * breeze, 660, .018 + breeze * .017, 2.9, 0, ambience, .78);
+      }
+    }
+    if (now >= nextDrop && rain + snow > .025) {
+      nextDrop = now + (.04 + random() * .14) / (rain + snow);
+      if (snow) burst("bandpass", 4600, 1900, snow * .08, .23, 0, ambience, .034);
+      else {
+        burst("bandpass", 1750 + random() * 3300, 810, rain * .28, .14, 0, ambience);
+        const drop = 670 + random() * 1500;
+        burst("sine", drop, drop * 1.6, rain * .043, .098, .005, ambience);
+      }
+    }
+  }
+  function finish() {
+    // Let the final collision decay even if it drained the last of the battery.
+    master.gain.setTargetAtTime(0, ctx.currentTime + .18, .065);
+    setTimeout(() => ctx.close(), 600);
+  }
+  return { ctx, play, update, finish, enable: on => master.gain.setTargetAtTime(on ? .8 : 0, ctx.currentTime, .018) };
+}
+
 const view = document.getElementById("view");
 const ui = Object.fromEntries([
-  "intro", "seed", "loading", "takeoff", "hud", "pause", "dialog-layer", "dialog-title",
+  "intro", "seed", "loading", "takeoff", "hud", "pause", "sound", "dialog-layer", "dialog-title",
   "dialog-copy", "resume", "restart", "heading", "altitude", "speed", "charge",
   "charge-fill", "charge-time", "mode", "condition", "weather-countdown",
   "stick-pad", "pad-hover", "gauge", "minimap", "vehicle", "mission-note", "combat-log", "impact-halo", "scope", "scope-range",
@@ -5528,6 +5846,8 @@ let wildlife;
 let renderer;
 let minimap;
 let weather;
+let sound;
+let soundOn = true;
 let touchLook;
 let lastTouchAt = -1000;
 let preview;
@@ -5612,6 +5932,12 @@ function setPhase(next, focus = true) {
 
   if (flight) flight.setInputEnabled(playing);
   if (!playing) {
+    if (next === "paused") sound?.ctx.suspend();
+    else if (sound) {
+      if (next === "ended") sound.finish();
+      else sound.ctx.close();
+      sound = null;
+    }
     game?.clearInput();
     ui.scope.hidden = true;
     delete ui.hud.dataset.scoped;
@@ -5661,7 +5987,7 @@ function setupIsland(seed) {
   minimap.setIsland(island);
   weather = createWeather(island.seed, island.seasonIndex);
   flight = createFlight(island, view);
-  game = createGameplay(island, flight);
+  game = createGameplay(island, flight, (kind, amount, point) => sound?.play(kind, amount, point));
   wildlife = createWildlife(island);
   ui.seed.textContent = seedLabel(island.seed);
   ui.season.textContent = seasons[island.seasonIndex];
@@ -5704,6 +6030,18 @@ function showError(error, message) {
 
 function startFlight() {
   if (phase !== "ready" && phase !== "paused") return;
+  const Context = window.AudioContext || window.webkitAudioContext;
+  if (Context && !ui.sound.disabled) {
+    try {
+      sound ??= createSound(new Context(), island, flight);
+      sound.enable(soundOn);
+      sound.ctx.resume();
+    } catch (error) {
+      console.warn("无法启动声音", error);
+      ui.sound.disabled = true;
+    }
+  } else ui.sound.disabled = true;
+  ui.sound.setAttribute("aria-pressed", String(soundOn && !ui.sound.disabled));
   setPhase("playing");
   updateHUD();
 }
@@ -5814,11 +6152,15 @@ function frame(now) {
         game.navigate(step);
         const collisions = flight.state.collisions;
         flight.update(step);
-        if (flight.state.collisions !== collisions) game.stopAuto("碰撞回弹 · 已切回一档");
+        if (flight.state.collisions !== collisions) {
+          sound?.play(flight.state.contact);
+          game.stopAuto("碰撞回弹 · 已切回一档");
+        }
         if (!flight.state.ended) game.update(step);
         accumulator -= step;
       }
       updateWeather(flight.state.elapsed);
+      sound?.update(environment);
       renderScene(flight.camera, renderHeight);
       if (now - hudTimestamp > 83 || flight.state.ended) {
         hudTimestamp = now;
@@ -5978,6 +6320,7 @@ const manualControls = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight
 document.addEventListener("keydown", event => {
   if (phase === "playing" && !event.metaKey && !event.ctrlKey && !event.altKey) {
     if (manualControls.has(event.code) && !(event.code === "Space" && event.target?.tagName === "BUTTON")) game.stopAuto();
+    if (event.code === "KeyM" && !event.repeat) ui.sound.click();
     if (event.code === "KeyQ" || event.code === "KeyE" || event.code === "KeyR") {
       event.preventDefault();
       if (event.repeat) return;
@@ -5997,6 +6340,13 @@ document.addEventListener("keydown", event => {
 });
 document.addEventListener("keyup", event => {
   if (event.code === "KeyE") game?.holdGun("keyboard", false);
+});
+ui.sound.addEventListener("click", () => {
+  if (phase !== "playing") return;
+  soundOn = !soundOn;
+  sound.enable(soundOn);
+  ui.sound.setAttribute("aria-pressed", String(soundOn));
+  view.focus({preventScroll:true});
 });
 ui["auto-flight"].addEventListener("click", () => {
   if (phase === "playing") game.toggleAuto();
